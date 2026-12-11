@@ -57,7 +57,7 @@ The exact versions of [Python](https://www.python.org/), [bcftools](http://samto
 ## Getting Started
 
 These instructions will provide an easy way to get *vcf2gwas* running on your local machine.  
-*vcf2gwas* works on macOS and Linux systems when run via [conda](https://conda.io/projects/conda/en/latest/user-guide/install/index.html). When running the [*vcf2gwas* docker image](https://hub.docker.com/r/fvogt257/vcf2gwas), *vcf2gwas* runs on all operating systems supported by [docker](https://www.docker.com/).
+*vcf2gwas* works on macOS and Linux systems (Python 3.10–3.13) when run via [conda](https://conda.io/projects/conda/en/latest/user-guide/install/index.html) or [micromamba](https://mamba.readthedocs.io/en/latest/user_guide/micromamba.html). When running the multi-architecture (`linux/amd64`, `linux/arm64`) *vcf2gwas* Docker image, *vcf2gwas* runs on all operating systems supported by [docker](https://www.docker.com/).
 
 ### Prerequisites
 
@@ -84,6 +84,14 @@ Now, the *vcf2gwas* package can be installed:
 conda install vcf2gwas -c conda-forge -c bioconda -c fvogt257 
 ```
 
+Alternatively, from a cloned repository using `environment.yml` (recommended for Python 3.10–3.13):
+
+```
+conda env create -f vcf2gwas/environment.yml
+conda activate vcf2gwas
+pip install --no-deps --no-build-isolation .
+```
+
 Everything is ready for analysis now.  
 Optionally, to test the installation and copy the example files to your current working directory, run:
 
@@ -99,17 +107,23 @@ conda deactivate
 
 ### Installation via docker
 
-To download the [*vcf2gwas* docker image](https://hub.docker.com/r/fvogt257/vcf2gwas),  run the following command:
+Multi-architecture Docker images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry (and legacy images on [Docker Hub](https://hub.docker.com/r/fvogt257/vcf2gwas)):
 
 ```
-docker pull fvogt257/vcf2gwas
+docker pull ghcr.io/frankvogt/vcf2gwas:latest
 ```
 
 Everything is ready for analysis now.  
 Optionally, to test the image and copy the example files to your current working directory, run:
 
 ```
-docker run -v /path/to/current-working-directory/:/vcf2gwas/ fvogt257/vcf2gwas -v test
+docker run -v /path/to/current-working-directory/:/vcf2gwas/ ghcr.io/frankvogt/vcf2gwas:latest -v test
+```
+
+To build the multi-arch image locally with Docker Buildx:
+
+```
+docker buildx build --platform linux/amd64,linux/arm64 -f files/Docker/Dockerfile .
 ```
 
 ## Usage
@@ -330,6 +344,15 @@ set value where to draw significant line in manhattan plot
 <int> represents -log10(1e-<int>).  
 Default: Bonferroni corrected with total amount of SNPs used for analysis.  
 set <int> to '0' to disable line
+
+* `-cm` / `--correction` <method>  
+multiple testing correction method to use for the significance threshold (`bonferroni` (default) or `fdr` for Benjamini-Hochberg FDR).
+
+* `--sex-file` <filename>  
+optional PLINK2 `--update-sex` file for datasets containing sex chromosomes (`chrX`/`chrY`).
+
+* `--split-par` <build>  
+optional PLINK2 `--split-par` build code (e.g., `b37`, `b38`, `hg19`, `hg38`) for human `chrX` pseudoautosomal regions.
 
 * `-nl` / `--nolabel`  
 remove the SNP labels in the manhattan plot  

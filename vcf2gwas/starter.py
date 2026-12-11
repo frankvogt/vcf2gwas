@@ -31,17 +31,14 @@ import math
 import itertools
 import concurrent.futures
 import multiprocessing as mp
-from psutil import virtual_memory
-import pandas as pd
 
-
-pd.options.mode.chained_assignment = None
 
 #################### Setting variables ####################
 
 argvals = None
 
 P = Parser(argvals)
+configure_plot_style(P.set_fontsize())
 out_dir = P.set_out_dir()
 out_dir2 = os.path.join(out_dir, "Output")
 os.makedirs(out_dir2, exist_ok=True)
@@ -81,7 +78,7 @@ file.close()
 
 # get genotype file input
 snp_file2 = P.set_geno()
-if snp_file2.endswith((".vcf", "vcf.gz")) == False:
+if snp_file2.endswith((".vcf", ".vcf.gz")) == False:
     msg = "VCF file is neither in .vcf or .vcf.gz format"
     raise ValueError(msg)
 snp_file = os.path.split(snp_file2)[1]
@@ -219,11 +216,11 @@ if pheno_files != None:
     Log.print_log(f'Phenotype file(s): {listtostring(pheno_files, ", ")}')
 if covar != None:
     if geno_pca_switch == True:
-        Log.print_log(f'Covariates: principal components of genotype file')
+        Log.print_log('Covariates: principal components of genotype file')
     elif umap_switch2 == True:
-        Log.print_log(f'Covariates: UMAP embeddings of phenotype file')
+        Log.print_log('Covariates: UMAP embeddings of phenotype file')
     elif pca_switch2 == True:
-        Log.print_log(f'Covariates: principal components of phenotype file')
+        Log.print_log('Covariates: principal components of phenotype file')
     else:
         Log.print_log(f'Covariate file: {covar}')
 if gene_file != None:
@@ -323,7 +320,7 @@ Log.print_log("\nPreparing files\n")
 
 memory = P.set_memory()
 memory_org = memory
-memory_total = int(((virtual_memory().total/1e9)//2)*1e3)
+memory_total = get_default_memory_mb()
 if memory_total < memory:
     memory = memory_total
 memory2 = memory
@@ -334,7 +331,7 @@ if memory < 1000:
 threads = P.set_threads()
 os.environ['NUMEXPR_MAX_THREADS'] = str(threads)
 threads_org = threads
-cpu = mp.cpu_count()-1
+cpu = get_default_threads()
 if cpu == 0:
     cpu = 1
 if cpu < threads:
@@ -435,7 +432,7 @@ if pheno_files != None:
         l = len(df.columns)
 
         #check if columns exist
-        if umap_switch and pca_switch == False:
+        if not umap_switch and not pca_switch:
             if set(X).issubset([i+1 for i in list(range(l))]) == False:
                 msg = "The selected phenotype data does not exist in the phenotype file"
                 raise_error(ValueError, msg, Log)
@@ -470,7 +467,7 @@ if pheno_files != None:
                     pheno_files2.append(pheno_file3)
                 Starter.umap_calc(df, pheno_file3, umap_n, seed, pheno_path, umapmetric, Log)
                 Log.print_log(f'Saved as "{pheno_file3}" temporarily in {pheno_path}\nUMAP calculated successful\n')
-        
+
         if pca_switch == True or pca_switch2 == True:
             if l < pca_n:
                 msg = f'Not enough phenotypes in {pheno_file} to perform PCA (at least {pca_n} required)'
@@ -513,7 +510,7 @@ if pheno_files != None:
             raise_warning(UserWarning, msg, Log)
             X = list(range(len(df.columns)))
             X = [i+1 for i in X]
-            
+
         if A == True:
             l = len(df.columns)
             X = list(range(len(df.columns)))
@@ -532,7 +529,7 @@ if pheno_files != None:
                 msg = e
                 raise_error(RuntimeError, msg, Log)
 
-            
+
         if switch == True:
             rest = threads%len(pheno_files2)
             threads2 = threads//len(pheno_files2)
@@ -602,7 +599,7 @@ if not os.path.exists(f"{snp_file2}.csi"):
     timer_total = round(timer_end - timer, 2)
     Log.print_log(f'VCF file successfully indexed (Duration: {runtime_format(timer_total)})')
 else:
-    Log.print_log(f'VCF file already indexed')
+    Log.print_log('VCF file already indexed')
 
 chr2, chr_num = Converter.check_chrom(snp_file2, chr)
 chr_list = chr2
@@ -660,7 +657,7 @@ args.insert(0, snp_file2)
 args.insert(0, "--vcf")
 args.insert(0, timestamp2)
 args.insert(0, "--timestamp")
-args.insert(0, 'python3.9')
+args.insert(0, sys.executable)
 args.insert(1, os.path.join(os.path.dirname(__file__), 'analysis.py'))
 args.insert(2, '--memory')
 args.insert(3, str(memory2))
@@ -714,7 +711,7 @@ Log.print_log("\nFile preparations completed")
 
 Log.print_log("\nStarting analysis..")
 with concurrent.futures.ProcessPoolExecutor(mp_context=mp.get_context('fork'), max_workers=threads_org) as executor:
-        executor.map(Starter.run_vcf2gwas, args_list, itertools.repeat(dir_temp))
+        list(executor.map(Starter.run_vcf2gwas, args_list, itertools.repeat(dir_temp)))
 Starter.check_return_codes(Log, dir_temp)
 
 #################### summary and clean-up ####################
@@ -762,7 +759,7 @@ if switch == False:
         for file in pheno_list:
             os.remove(os.path.join(pheno_files_path[0], file))
         c = 1
-        for pheno_t in pheno_temp:                
+        for pheno_t in pheno_temp:
             for folder in os.listdir(path5):
                 if pheno_t == folder:
                     folder2 = folder.replace(f".{part_str}{c}", "")
@@ -802,11 +799,11 @@ if geno_pca_switch == True:
 if umap_switch == True or pca_switch ==True or umap_switch2 == True or pca_switch2 == True:
     switch_names = ["UMAP", "PCA"]
     x = 0
-    for switch in [umap_switch, pca_switch, umap_switch2, pca_switch2]:
-        if switch == True:
+    for sw in [umap_switch, pca_switch, umap_switch2, pca_switch2]:
+        if sw == True:
             path4 = os.path.join(path, switch_names[x%2], f'{switch_names[x%2]}_{timestamp2}')
             make_dir(path4)
-            y = 0 
+            y = 0
             for pheno_file in pheno_files:
                 pheno_path = pheno_files_path[y]
                 if umap_switch == True and pca_switch == True:
@@ -826,7 +823,7 @@ if umap_switch == True or pca_switch ==True or umap_switch2 == True or pca_switc
 if transform_switch == True:
     path5 = os.path.join(path, "Transformation", f'{"Transformation"}_{timestamp2}')
     make_dir(path5)
-    y = 0 
+    y = 0
     for pheno_file in pheno_files:
         pheno_path = pheno_files_path[y]
         for files in os.listdir(pheno_path):
@@ -882,11 +879,13 @@ sig_level = Starter.get_count("vcf2gwas_sig_level.txt", dir_temp)
 ind_count = Starter.get_count("vcf2gwas_ind_count.txt", dir_temp)
 gemma_count = Starter.get_count("vcf2gwas_ind_gemma.txt", dir_temp)
 failed_count, failed_list = Starter.get_gemma_fail(dir_temp)
+correction = P.set_correction()
 Log.summary(
-    snp_file, pheno_files, covar, X, Y, model2_temp, n, filename, min_af, A, B, 
-    pca, keep, memory, threads, n_top, gene_file, species, gene_thresh, multi, umap_n, umapmetric, pca_n, 
+    snp_file, pheno_files, covar, X, Y, model2_temp, n, filename, min_af, A, B,
+    pca, keep, memory, threads, n_top, gene_file, species, gene_thresh, multi, umap_n, umapmetric, pca_n,
     out_dir2, analysis_num, sigval, nolabel, chr, chr3, chr_num, X_names, snp_total, snp_sig, sig_level, geno_pca_switch, burn, sampling, snpmax, noqc,
-    input_str, noplot, ind_count, gemma_count, umap_switch2, pca_switch2, ascovariate, transform_metric, failed_count, failed_list
+    input_str, noplot, ind_count, gemma_count, umap_switch2, pca_switch2, ascovariate, transform_metric, failed_count, failed_list,
+    correction=correction
 )
 
 if model != None:

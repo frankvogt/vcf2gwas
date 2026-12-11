@@ -32,30 +32,30 @@ from vcf2gwas.install import main as installer
 argvals = None
 
 def main(timestamp, argvals=argvals):
-    
+
     version = set_version_number()
     print(f"\nvcf2gwas v{version} \n")
     print("Initialising..\n")
     P = Parser(argvals)
     args = sys.argv[1:]
-    args.insert(0, 'python3.9')
+    args.insert(0, sys.executable)
     args.insert(1, os.path.join(os.path.dirname(__file__), 'starter.py'))
-    
+
     try:
         args = delete_string(args, ['--timestamp'])
-    except:
+    except Exception:
         pass
     args.insert(2, timestamp)
     args.insert(2, "--timestamp")
-    
+
     geno = P.set_geno()
     if geno == "test":
         source = os.path.join(os.path.dirname(__file__), 'starter.py')
         installer()
         vcf = os.path.join("input", "example.vcf.gz")
         pheno = os.path.join("input", "example.csv")
-        args = f'python3.9 {source} --timestamp {timestamp} -v {vcf} -pf {pheno} -p 1 -lm'.split()
-    
+        args = [sys.executable, source, "--timestamp", timestamp, "-v", vcf, "-pf", pheno, "-p", "1", "-lm"]
+
     lm = P.set_lm()
     lmm = P.set_lmm()
     covar = P.set_covar()
@@ -71,7 +71,7 @@ def run_main():
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     try:
         sys.exit(main(timestamp))
-    except KeyboardInterrupt as e:
+    except KeyboardInterrupt:
         print("\nvcf2gwas interrupted")
         print("Cleaning up temporary files\n")
     finally:
@@ -81,7 +81,7 @@ if __name__ == '__main__':
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     try:
         sys.exit(main(timestamp))
-    except KeyboardInterrupt as e:
+    except KeyboardInterrupt:
         print("\nvcf2gwas interrupted")
         print("Cleaning up temporary files\n")
     finally:

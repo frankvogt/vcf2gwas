@@ -19,87 +19,135 @@ You should have received a copy of the GNU General Public License
 along with vcf2gwas.  If not, see <https://www.gnu.org/licenses/>.
 """
 
-from vcf2gwas.parsing import Parser
-#from parsing import *
+from vcf2gwas.parsing import get_default_memory_mb, get_default_threads
 
+import gzip
+import inspect
 import os
+import re
 import subprocess
 import sys
 import shutil
 import logging
-import multiprocessing as mp
 import random
 import time
 import warnings
 from collections import Counter
 from string import ascii_lowercase
 
-from psutil import virtual_memory
-try:
-    import numpy as np
-except ModuleNotFoundError:
-    subprocess.run(["conda", "install", "-c", "anaconda", "numpy==1.23*"])
-    import numpy as np
-try:
-    import pandas as pd
-except ModuleNotFoundError:
-    subprocess.run(["conda", "install", "-c", "anaconda", "pandas==1.5*"])
-    import pandas as pd
-try:
-    import matplotlib.pyplot as plt
-except ModuleNotFoundError:
-    subprocess.run(["conda", "install", "-c", "conda-forge", "matplotlib==3.7*"])
-    import matplotlib.pyplot as plt
-try:
-    import seaborn as sns
-except ModuleNotFoundError:
-    subprocess.run(["conda", "install", "-c", "anaconda", "seaborn==0.12*"])
-    import seaborn as sns
-try:
-    from sklearn.decomposition import PCA
-except ModuleNotFoundError:
-    subprocess.run(["conda", "install", "-c", "anaconda", "scikit-learn==1.2*"])
-    from sklearn.decomposition import PCA
-try:
-    from adjustText import adjust_text
-except ModuleNotFoundError:
-    subprocess.run(["conda", "install", "-c", "conda-forge", "adjusttext==0.7*"])
-    from adjustText import adjust_text
-import warnings
-warnings.filterwarnings("ignore", message=".*The 'nopython' keyword.*")
-try:
-    import umap
-except ModuleNotFoundError:
-    subprocess.run(["pip", "install", "umap-learn"])
-    import umap
-try:
-    import zarr
-except ModuleNotFoundError:
-    subprocess.run(["pip", "install", "zarr"])
-try:
-    import allel
-except ModuleNotFoundError:
-    subprocess.run(["pip", "install", "scikit-allel"])
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.decomposition import PCA
+from adjustText import adjust_text
 
-#from parsing import *
+warnings.filterwarnings("ignore", message=".*The 'nopython' keyword.*")
 
 sns.set_theme(style='white', palette='deep')
 
-#set fontsize
-argvals = None
-P = Parser(argvals)
-fontsize = P.set_fontsize()
-fontsize2 = fontsize - fontsize*0.1
-fontsize3 = fontsize - fontsize*0.5
-fontsize4 = fontsize - fontsize*0.7
-fontsize5 = fontsize - fontsize*0.92
-fontsize6 = fontsize - fontsize*0.94
+fontsize = 26
+fontsize2 = fontsize - fontsize * 0.1
+fontsize3 = fontsize - fontsize * 0.5
+fontsize4 = fontsize - fontsize * 0.7
+fontsize5 = fontsize - fontsize * 0.92
+fontsize6 = fontsize - fontsize * 0.94
 
-plt.rc("lines", linewidth=fontsize5, markersize=fontsize4)
-plt.rc('font', size=fontsize3, weight="bold")
-plt.rc('axes', linewidth=fontsize5)
-plt.rc('xtick.major', width=fontsize5, size=fontsize4)
-plt.rc('ytick.major', width=fontsize5, size=fontsize4)
+
+def configure_plot_style(fs: int = 26):
+    """Configure matplotlib rcParams and module-level font sizes."""
+    global fontsize, fontsize2, fontsize3, fontsize4, fontsize5, fontsize6
+    fontsize = fs
+    fontsize2 = fontsize - fontsize * 0.1
+    fontsize3 = fontsize - fontsize * 0.5
+    fontsize4 = fontsize - fontsize * 0.7
+    fontsize5 = fontsize - fontsize * 0.92
+    fontsize6 = fontsize - fontsize * 0.94
+
+    plt.rc("lines", linewidth=fontsize5, markersize=fontsize4)
+    plt.rc('font', size=fontsize3, weight="bold")
+    plt.rc('axes', linewidth=fontsize5)
+    plt.rc('xtick.major', width=fontsize5, size=fontsize4)
+    plt.rc('ytick.major', width=fontsize5, size=fontsize4)
+
+
+configure_plot_style(26)
+
+
+def _run_subprocess(cmd, tool_name, log=None, hint=None):
+    """Run an external bioinformatics CLI tool and surface stderr/hints on failure."""
+    process = subprocess.run(cmd, capture_output=True, text=True)
+    if process.returncode != 0:
+        stderr = (process.stderr or "").strip()
+        stdout = (process.stdout or "").strip()
+        detail = stderr or stdout or f"exit code {process.returncode}"
+        msg = f"{tool_name} failed (exit code {process.returncode}): {detail}"
+        if hint:
+            msg = f"{msg}\nHint: {hint}"
+        if log is not None:
+            log.error_log(msg)
+        print(msg, file=sys.stderr)
+        process.check_returncode()
+    return process
+
+
+def benjamini_hochberg(pvalues):
+    """Compute Benjamini-Hochberg FDR-adjusted p-values for a 1D array of p-values."""
+    p = np.asarray(pvalues, dtype=float)
+    if p.size == 0:
+        return p.copy()
+
+    # Prefer scipy's native implementation (SciPy >= 1.11) when there are no NaNs
+    valid_mask = ~np.isnan(p)
+    result = np.full_like(p, np.nan, dtype=float)
+    valid_p = p[valid_mask]
+    if valid_p.size == 0:
+        return result
+
+    try:
+        from scipy.stats import false_discovery_control
+        result[valid_mask] = false_discovery_control(np.clip(valid_p, 0.0, 1.0), method="bh")
+        return result
+    except ImportError:
+        pass
+
+    n = valid_p.size
+    order = np.argsort(valid_p, kind="mergesort")
+    ranked = valid_p[order]
+    ranks = np.arange(1, n + 1, dtype=float)
+    adjusted = ranked * (n / ranks)
+    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
+    adjusted = np.clip(adjusted, 0.0, 1.0)
+    out = np.empty(n, dtype=float)
+    out[order] = adjusted
+    result[valid_mask] = out
+    return result
+
+
+def _adjust_plot_texts(texts, x_vals, y_vals, **kwargs):
+    """Call adjust_text safely across adjustText 0.7 and >=0.8 APIs."""
+    if not texts:
+        return
+    try:
+        sig = inspect.signature(adjust_text)
+        params = sig.parameters
+        filtered_kwargs = {}
+        for key, value in kwargs.items():
+            if key in params:
+                filtered_kwargs[key] = value
+            elif key == "expand_text" and "expand" in params:
+                filtered_kwargs["expand"] = value
+            elif key == "lim" and "iter_lim" in params and "time_lim" not in params:
+                filtered_kwargs["iter_lim"] = value
+        if "time_lim" in params and "time_lim" not in filtered_kwargs:
+            filtered_kwargs["time_lim"] = 5
+        # adjustText 0.8+ prefers x=..., y=... or positional; pass x, y if accepted
+        if "x" in params and "y" in params:
+            adjust_text(texts, x=x_vals, y=y_vals, **filtered_kwargs)
+        else:
+            adjust_text(texts, x_vals, y_vals, **filtered_kwargs)
+    except Exception:
+        pass
 
 ############################## Functions ##############################
 
@@ -148,7 +196,7 @@ def check_files(snp_file2, gene_file, gene_file_path):
         raise FileNotFoundError(msg)
     if gene_file != None:
         for file in gene_file_path:
-            if os.path.isfile(file) == False: 
+            if os.path.isfile(file) == False:
                 msg = "Gene comparison file non existent, please check if file path was specified correctly"
                 raise FileNotFoundError(msg)
 
@@ -158,7 +206,7 @@ def check_files2(pheno_file, pheno_file2):
     checks if input files exists (Pheno file)"""
 
     if pheno_file != None:
-        if os.path.isfile(pheno_file2) == False: 
+        if os.path.isfile(pheno_file2) == False:
             msg = "Phenotype file non existent, please check if file path was specified correctly"
             raise FileNotFoundError(msg)
 
@@ -167,18 +215,18 @@ def check_files3(covar_file, covar_file2):
     checks if input files exists (Covar file)"""
 
     if covar_file != None:
-        if os.path.isfile(covar_file2) == False: 
+        if os.path.isfile(covar_file2) == False:
             msg = "Covariate file non existent, please check if file path was specified correctly"
             raise FileNotFoundError(msg)
 
 def make_dir(name):
-    """Description: 
+    """Description:
     creates the directory "name" if it doesn't already exist"""
 
     try:
         dir_check = False
         os.makedirs(name)
-    except OSError as e:
+    except OSError:
         dir_check = True
     return dir_check
 
@@ -188,7 +236,7 @@ def listtostring(l, string=' '):
 
     try:
         return string.join(map(str, l))
-    except Exception as e:
+    except Exception:
         pass
 
 def concat_lists(X, Y):
@@ -201,7 +249,7 @@ def concat_lists(X, Y):
 def set_cols(cols, X, pheno_subset):
     """Description:
     returns list of column names"""
-    
+
     if pheno_subset.empty == True:
         return []
     else:
@@ -308,7 +356,7 @@ def pheno_switcher2(genos, phenos, phenos2):
             if all(i in pdict.values() for i in phenos):
                 switch = 0
             else:
-                switch = -1    
+                switch = -1
 
         if switch == -1:
             msg = "Please make sure to only select phenotypes/covariates featured in the file"
@@ -365,7 +413,7 @@ def change_model_dir_names(name):
 
     name2 = name.removeprefix("-")
     if name in d:
-        name2 = d[name]    
+        name2 = d[name]
     return name2
 
 ############################## Classes ##############################
@@ -391,27 +439,28 @@ class Logger:
 
     def just_log(self, text):
         """Description:
-        prints text to log file"""        
+        prints text to log file"""
 
         self.logger.info(text)
-    
+
     def error_log(self, text):
         """Description:
-        prints error to log file"""        
+        prints error to log file"""
 
         self.logger.error(text)
 
     def warning_log(self, text):
         """Description:
-        prints warning to log file"""    
+        prints warning to log file"""
 
         self.logger.warning(text)
-    
+
     def summary(
-        self, snp_file, pheno_file, covar_file, X, Y, model, N, filename, min_af, A, B, 
-        pca, keep, memory, threads, n_top, gene_file, species, gene_thresh, multi, umap_n, umapmetric, pca_n, 
+        self, snp_file, pheno_file, covar_file, X, Y, model, N, filename, min_af, A, B,
+        pca, keep, memory, threads, n_top, gene_file, species, gene_thresh, multi, umap_n, umapmetric, pca_n,
         out_dir, analysis_num, sigval, nolabel, chr, chr2, chr_num, X_names, snp_total, snp_sig, sig_level, geno_pca_switch, burn, sampling, snpmax, noqc,
-        input_str, noplot, ind_count, gemma_count, umap_switch2, pca_switch2, ascovariate, transform_metric, failed_count, failed_list
+        input_str, noplot, ind_count, gemma_count, umap_switch2, pca_switch2, ascovariate, transform_metric, failed_count, failed_list,
+        correction="bonferroni"
     ):
         """Description:
         prints summary of input variables and methods"""
@@ -462,20 +511,20 @@ class Logger:
             else:
                 c = f'\n  Phenotypes chosen: {X}'
         if covar_file != None:
-            d = f'\n- Covariate file: "{covar_file}"' 
+            d = f'\n- Covariate file: "{covar_file}"'
             if Y == "":
                 e = '\n  Covariates chosen: None'
             else:
                 e = f'\n  Covariates chosen: {Y}'
             if geno_pca_switch == True:
                 d = f'\n- Covariates: principal components ({Y})'
-                e = "" 
+                e = ""
             if umap_switch2 == True:
                 d = f'\n- Covariates: UMAP embeddings of phenotype file ({Y})'
-                e = ""            
+                e = ""
             if pca_switch2 == True:
                 d = f'\n- Covariates: principal components of phenotype file ({Y})'
-                e = ""                    
+                e = ""
         if gene_file != None:
             q = []
             for gf, s_ in zip(gene_file, species):
@@ -503,9 +552,9 @@ class Logger:
             aa = f'\n  --chromosome {chr2}'
         if n_top != 15:
             j = f'\n  --topsnp {n_top}'
-        if memory != int(((virtual_memory().total/1e9)//2)*1e3):
+        if memory != get_default_memory_mb():
             k = f'\n  --memory {memory}'
-        if threads != mp.cpu_count()-1:
+        if threads != get_default_threads():
             l = f'\n  --threads {threads}'
         if sigval != None:
             x = f'\n  --sigval {sigval}'
@@ -517,11 +566,11 @@ class Logger:
             aj = f'\n  --snpmax {snpmax}'
         if A == True:
             m = '\n  --allphenotypes'
-            c = f'\n  Phenotypes chosen: all phenotypes'
+            c = '\n  Phenotypes chosen: all phenotypes'
         if B == True:
             if geno_pca_switch == False and umap_switch2 == False and pca_switch2 == False:
                 n = '\n  --allcovariates'
-                e = f'\n  Covariates chosen: all covariates'
+                e = '\n  Covariates chosen: all covariates'
         if keep == True:
             o = '\n  --retain'
         if pca != None:
@@ -551,13 +600,16 @@ class Logger:
             ar = '\n  --transform'
             if transform_metric != "wisconsin":
                 ar = f'\n  --transform {transform_metric}'
+        au = ''
+        if correction != "bonferroni":
+            au = f'\n  --correction {correction}'
         if failed_count > 0:
             at = f'\nGEMMA failed for {failed_count} phenotype(s) ({failed_list})'
         else:
             at = "\nGEMMA successful for all phenotypes"
 
         self.logger.info(
-            f'\nSummary:\n\nOutput directory:{v}\n\nIndividuals analyzed:\nCleared for analysis: {an}\nAnalyzed by GEMMA: {ao}\n\nPhenotypes analyzed in total:{w} {ab}{at}\n\nChromosomes analyzed in total:{z} ({ac})\n\nVariants analyzed: \nTotal: {ad} \nSignificant: {ae} \nLevel of significance: {af} \n\n\nInput:\n\nCommand:{al}\n\nFiles:{a}{b}{c}{d}{e}{q}{r}{h}\n\nGEMMA parameters:{f}{g}\n\nOptions:{t}{ap}{u}{aq}{ar}{s}{i}{aa}{j}{k}{l}{x}{ag}{ah}{aj}{m}{n}{y}{ak}{am}{o}{p}'
+            f'\nSummary:\n\nOutput directory:{v}\n\nIndividuals analyzed:\nCleared for analysis: {an}\nAnalyzed by GEMMA: {ao}\n\nPhenotypes analyzed in total:{w} {ab}{at}\n\nChromosomes analyzed in total:{z} ({ac})\n\nVariants analyzed: \nTotal: {ad} \nSignificant: {ae} \nLevel of significance: {af} \n\n\nInput:\n\nCommand:{al}\n\nFiles:{a}{b}{c}{d}{e}{q}{r}{h}\n\nGEMMA parameters:{f}{g}\n\nOptions:{t}{ap}{u}{aq}{ar}{s}{i}{aa}{j}{k}{l}{x}{au}{ag}{ah}{aj}{m}{n}{y}{ak}{am}{o}{p}'
         )
 
 
@@ -568,9 +620,8 @@ class Starter:
     def run_vcf2gwas(args, dir_temp):
         process = subprocess.run(args)
         code = process.returncode
-        file = open(os.path.join(dir_temp, "vcf2gwas_process_report.txt"), 'a')
-        file.write(str(code))
-        file.close()
+        with open(os.path.join(dir_temp, "vcf2gwas_process_report.txt"), 'a') as file:
+            file.write(f'{code}\n')
 
     def get_gene_file(gene_files, Log):
 
@@ -624,13 +675,13 @@ class Starter:
                 msg = "Two different species chosen for gene comparison"
                 raise_error(ValueError, msg, Log)
 
-        
+
         gene_files2 = list(set(gene_files2))
 
         #remove files with duplicate names
         gene_files2_names = [""]
         x_list = []
-        x = 0 
+        x = 0
         for name in gene_files2:
             y = 0
             temp = os.path.split(name)[1]
@@ -677,9 +728,7 @@ class Starter:
         """Description:
         performs dimension reduction via UMAP"""
 
-        df.fillna("NA", inplace=True)
-        df = df.replace("NA",np.nan)
-        df = df.dropna(how="any")
+        df = df.replace("NA", np.nan).dropna(how="any")
         if df.empty:
             msg = "Too many missing values to perform UMAP!"
             raise_error(ValueError, msg, Log)
@@ -692,8 +741,14 @@ class Starter:
         emb_list = []
         for i in range(n):
             emb_list.append(f'Emb{i+1}')
-        
-        #run umap 
+
+        #run umap
+        try:
+            import umap
+        except ModuleNotFoundError as exc:
+            raise ImportError(
+                "umap-learn is required for -U/--UMAP. Install it with 'pip install umap-learn' or via conda."
+            ) from exc
         reducer = umap.UMAP(random_state=rand, min_dist=0.1, n_components=n, n_neighbors=5, metric=metric)
         embedding = reducer.fit_transform(x)
         embeddingDf = pd.DataFrame(data = embedding, columns=emb_list )
@@ -703,7 +758,7 @@ class Starter:
         if n == 2:
             texts = []
             plt.subplots(figsize=(12,12))
-            sns.scatterplot("Emb1","Emb2", data=embeddingDf)
+            sns.scatterplot(x="Emb1", y="Emb2", data=embeddingDf)
             sns.despine(offset=10)
             Starter.label_point(embeddingDf.Emb1, embeddingDf.Emb2, embeddingDf.host, texts) #custom function used
             plt.title("UMAP embeddings", fontsize=fontsize)
@@ -711,7 +766,7 @@ class Starter:
             plt.yticks(fontsize=fontsize2, fontweight="bold")
             plt.xlabel("Embedding 1", fontsize=fontsize, fontweight="bold")
             plt.ylabel("Embedding 2", fontsize=fontsize, fontweight="bold")
-            adjust_text(texts, embeddingDf['Emb1'].values, embeddingDf['Emb2'].values, expand_text=(1.02, 1.02), expand_align=(1.02, 1.02), force_text=(0,0.7), lim=250, arrowprops=dict(arrowstyle="-", color='k', lw=0.5, alpha=0.6))
+            _adjust_plot_texts(texts, embeddingDf['Emb1'].values, embeddingDf['Emb2'].values, expand_text=(1.02, 1.02), expand_align=(1.02, 1.02), force_text=(0,0.7), lim=250, arrowprops=dict(arrowstyle="-", color='k', lw=0.5, alpha=0.6))
             plt.savefig(os.path.join(pheno_path, f'{pheno_file.removesuffix(".csv")}.png'))
             plt.close()
 
@@ -723,9 +778,7 @@ class Starter:
         """Description:
         performs principal component analysis"""
 
-        df.fillna("NA", inplace=True)
-        df = df.replace("NA",np.nan)
-        df = df.dropna(how="any")
+        df = df.replace("NA", np.nan).dropna(how="any")
         if df.empty:
             msg = "Too many missing values to perform PCA!"
             raise_error(ValueError, msg, Log)
@@ -736,12 +789,12 @@ class Starter:
         for i in range(n):
             pc_list.append(f'PC{i+1}')
 
-        #run pca 
+        #run pca
         pca = PCA(n_components=n)
         embedding = pca.fit_transform(x)
         embeddingDf = pd.DataFrame(data = embedding, columns=pc_list)
         embeddingDf['host']=y
-        
+
         #plot scree plot
         df_scree = pd.DataFrame({'var':pca.explained_variance_ratio_, 'PC':pc_list})
         plt.subplots(figsize=(16,12))
@@ -758,7 +811,7 @@ class Starter:
         if n == 2:
             texts = []
             plt.subplots(figsize=(12,12))
-            sns.scatterplot("PC1","PC2", data=embeddingDf)
+            sns.scatterplot(x="PC1", y="PC2", data=embeddingDf)
             sns.despine(offset=10)
             Starter.label_point(embeddingDf.PC1, embeddingDf.PC2, embeddingDf.host, texts) #custom function used
             plt.title("Principal components", fontsize=fontsize)
@@ -766,11 +819,11 @@ class Starter:
             plt.yticks(fontsize=fontsize2, fontweight="bold")
             plt.xlabel("Principal Component 1", fontsize=fontsize, fontweight="bold")
             plt.ylabel("Principal Component 2", fontsize=fontsize, fontweight="bold")
-            adjust_text(texts, embeddingDf['PC1'].values, embeddingDf['PC2'].values, expand_text=(1.02, 1.02), expand_align=(1.02, 1.02), force_text=(0,0.7), lim=250, arrowprops=dict(arrowstyle="-", color='k', lw=0.5, alpha=0.6))
+            _adjust_plot_texts(texts, embeddingDf['PC1'].values, embeddingDf['PC2'].values, expand_text=(1.02, 1.02), expand_align=(1.02, 1.02), force_text=(0,0.7), lim=250, arrowprops=dict(arrowstyle="-", color='k', lw=0.5, alpha=0.6))
             plt.savefig(os.path.join(pheno_path, f'{pheno_file.removesuffix(".csv")}.png'))
             plt.close()
 
-        embeddingDf.set_index("host", inplace=True, drop=True)
+        embeddingDf = embeddingDf.set_index("host", drop=True)
         embeddingDf.index.name = None
         embeddingDf.to_csv(os.path.join(pheno_path, pheno_file))
 
@@ -789,11 +842,10 @@ class Starter:
         ind = 1
         for i in X:
             df_new = df.iloc[:,i-1]
-            df_new.fillna("NA", inplace=True)
             df_name = pheno_file.removesuffix(".csv")
             df_name = f'{df_name}.{part_str}{ind}.csv'
             pheno_list.append(df_name)
-            df_new.to_csv(os.path.join(pheno_path, df_name))
+            df_new.to_csv(os.path.join(pheno_path, df_name), na_rep="NA")
             ind += 1
 
     def split_phenofile2(threads, threads3, rest2, col_dict, X, df, pheno_file, pheno_list, pheno_path, part_str):
@@ -810,11 +862,10 @@ class Starter:
             col_dict[i] = cols
 
             df_new = df.iloc[:,[X[i]-1 for i in col_dict[i]]]
-            df_new.fillna("NA", inplace=True)
             df_name = pheno_file.removesuffix(".csv")
             df_name = f'{df_name}.{part_str}{i+1}.csv'
             pheno_list.append(df_name)
-            df_new.to_csv(os.path.join(pheno_path, df_name))
+            df_new.to_csv(os.path.join(pheno_path, df_name), na_rep="NA")
 
     def delete_string(args, strings):
 
@@ -842,7 +893,7 @@ class Starter:
                     args_list[i].insert(8, "--allphenotypes")
 
     def edit_args2(pheno_list, args, args_list, threads_list, pheno_file, A, pheno_path):
-        
+
         for i in range(len(pheno_list)):
             args2 = list(args)
             args_list.append(args2)
@@ -862,7 +913,7 @@ class Starter:
 
     def check_return_codes(Log, dir_temp):
 
-        code_file = open(os.path.join(dir_temp, "vcf2gwas_process_report.txt"), 'r')
+        code_file = open(os.path.join(dir_temp, "vcf2gwas_process_report.txt"))
         code_file_str = code_file.read()
         if "1" in code_file_str:
             if "0" in code_file_str:
@@ -875,17 +926,18 @@ class Starter:
         elif "0" not in code_file_str:
             code_file.close()
             shutil.rmtree(dir_temp, ignore_errors=True)
-            msg = "During the analysis, vcf2gwas encountered an unexpected error"
+            codes_summary = ", ".join(code_file_str.split()) or "none"
+            msg = f"During the analysis, vcf2gwas encountered an unexpected error (child exit code(s): {codes_summary})"
             raise_error(RuntimeError, msg, Log)
         else:
             code_file.close()
             os.remove(os.path.join(dir_temp, "vcf2gwas_process_report.txt"))
             Log.print_log("Analysis successfully completed\n")
-            
+
     def get_snpcounts(dir_temp):
 
-        file = open(os.path.join(dir_temp, "vcf2gwas_snpcount_total.txt"), "r")
-        file2 = open(os.path.join(dir_temp, "vcf2gwas_snpcount_sig.txt"), "r")
+        file = open(os.path.join(dir_temp, "vcf2gwas_snpcount_total.txt"))
+        file2 = open(os.path.join(dir_temp, "vcf2gwas_snpcount_sig.txt"))
         try:
             lines = file.readlines()
             file.close()
@@ -912,11 +964,11 @@ class Starter:
             n = listtostring([n1, n2], " - ")
         os.remove(os.path.join(dir_temp, "vcf2gwas_snpcount_total.txt"))
         os.remove(os.path.join(dir_temp, "vcf2gwas_snpcount_sig.txt"))
-        return x, n 
+        return x, n
 
     def get_count(name, dir_temp):
 
-        file = open(os.path.join(dir_temp, name), "r")
+        file = open(os.path.join(dir_temp, name))
         try:
             lines = file.readlines()
             file.close()
@@ -939,14 +991,14 @@ class Starter:
 
     def get_gemma_fail(dir_temp):
 
-        file = open(os.path.join(dir_temp, "vcf2gwas_gemma_fail.txt"), 'r')
+        file = open(os.path.join(dir_temp, "vcf2gwas_gemma_fail.txt"))
         lines = file.readlines()
         file.close()
         lines = [i.rstrip() for i in lines]
         failed = listtostring(lines, ",")
 
         return len(lines), failed
-        
+
 
 class QC:
 
@@ -956,7 +1008,7 @@ class QC:
 
             x_name = df.columns[x-1]
 
-            fig = plt.figure(figsize=(16,12))
+            plt.figure(figsize=(16,12))
             sns.histplot(df[x_name])
             sns.despine(offset=10)
             plt.title(f'Distribution of {x_name}', fontsize=fontsize)
@@ -968,37 +1020,49 @@ class QC:
             plt.close()
 
     def plot_windowed_variant_density(pos, window_size, outname, qc_dir, title=None):
+        pos = np.asarray(pos)
+        if pos.size == 0:
+            return
 
-        # setup windows 
-        bins = np.arange(0, pos.max(), window_size)
-        
+        # setup windows (handle short scaffolds where max(pos) <= window_size)
+        max_pos = float(pos.max())
+        bins = np.arange(0, max_pos + window_size, window_size)
+        if bins.size < 2:
+            bins = np.array([0.0, max(max_pos, float(window_size))])
+
         # use window midpoints as x coordinate
-        x = (bins[1:] + bins[:-1])/2
-        
+        x = (bins[1:] + bins[:-1]) / 2
+
         # compute variant density in each window
         h, _ = np.histogram(pos, bins=bins)
         y = h / window_size
-        
+
         # plot
         plt.subplots(figsize=(16, 10))
         sns.lineplot(x=x, y=y)
         sns.despine(offset=10)
-        #sns.set_context("talk")
         if title:
             plt.title(title, fontsize=fontsize)
         plt.xticks(fontsize=fontsize2, fontweight="bold")
         plt.yticks(fontsize=fontsize2, fontweight="bold")
-        
+
         plt.xlabel('Chromosome position (bp)', fontsize=fontsize, fontweight="bold")
         plt.ylabel('Variant density (bp$^{-1}$)', fontsize=fontsize, fontweight="bold")
         plt.savefig(os.path.join(qc_dir, f'{outname}.png'))
         plt.close()
 
     def plot_variant_hist(variants, f, outname, qc_dir, bins=30):
-        
         if f == 'DP':
             bins = 50
-        x = variants[f][:]
+        if isinstance(variants, dict) or (hasattr(variants, "dtype") and getattr(variants.dtype, "names", None)):
+            x = np.asarray(variants[f][:])
+        elif hasattr(variants, "__getitem__") and not isinstance(variants, (np.ndarray, list, tuple, pd.Series)):
+            x = np.asarray(variants[f][:])
+        else:
+            x = np.asarray(variants)
+        x = x[np.isfinite(x)]
+        if x.size == 0:
+            return
         plt.subplots(figsize=(16, 12))
         sns.histplot(data=x, bins=bins)
         sns.despine(offset=10)
@@ -1010,39 +1074,69 @@ class QC:
         plt.savefig(os.path.join(qc_dir, f'{outname}.png'))
         plt.close()
 
+    @staticmethod
+    def _detect_vcf_info_fields(vcf, candidates=("DP", "MQ", "QD")):
+        """Return candidate INFO field names declared in the VCF header."""
+        opener = gzip.open if str(vcf).endswith(".gz") else open
+        found = set()
+        info_re = re.compile(r"^##INFO=<ID=([^,>]+)")
+        with opener(vcf, "rt", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("#CHROM"):
+                    break
+                if line.startswith("##INFO="):
+                    match = info_re.match(line)
+                    if match:
+                        found.add(match.group(1))
+                elif not line.startswith("#"):
+                    break
+        return [tag for tag in candidates if tag in found]
+
     def geno_QC(vcf, dir_name, qc_dir, chr, Log):
+        available_tags = QC._detect_vcf_info_fields(vcf, candidates=("DP", "MQ", "QD"))
+        fmt = "%POS" + "".join(f"\t%INFO/{tag}" for tag in available_tags) + "\n"
 
         for i in chr:
             Log.print_log(f'QC for Chromosome: {i}')
             chr_dir = os.path.join(qc_dir, i)
-            os.makedirs(chr_dir)
-            zname = os.path.join(dir_name, f'vcf_temp_{i}.zarr')
-            allel.vcf_to_zarr(vcf, zname, fields='*', region=i, overwrite=True)
-            callset = zarr.open_group(zname, mode='r')
+            os.makedirs(chr_dir, exist_ok=True)
 
-            names = ['POS', 'REF', 'ALT']
-            for s in ['DP', 'MQ', 'QD']:
+            proc = _run_subprocess(
+                ["bcftools", "query", "-r", str(i), "-f", fmt, vcf],
+                "bcftools query",
+                log=Log,
+            )
+
+            pos_list = []
+            tag_lists = {tag: [] for tag in available_tags}
+            for line in proc.stdout.splitlines():
+                if not line:
+                    continue
+                parts = line.split("\t")
                 try:
-                    callset[f'variants/{s}']
-                    names.append(s)
-                except Exception:
-                    pass
+                    pos_list.append(int(parts[0]))
+                except (ValueError, IndexError):
+                    continue
+                for idx, tag in enumerate(available_tags, start=1):
+                    val_str = parts[idx] if idx < len(parts) else "."
+                    if val_str not in ("", "."):
+                        try:
+                            tag_lists[tag].append(float(val_str))
+                        except ValueError:
+                            pass
 
-            variants = allel.VariantChunkedTable(callset['variants'], names=names)
-
-            pos = variants['POS'][:]
+            pos = np.asarray(pos_list, dtype=np.int64)
             QC.plot_windowed_variant_density(pos, 100000, f'VD_{i}', chr_dir, title='Raw variant density')
-    
-            for val in ['DP', 'MQ', 'QD']:
-                if val in names:
-                    QC.plot_variant_hist(variants, val, f'{val}_{i}', chr_dir)
-            
-            shutil.rmtree(zname, ignore_errors=True)
+
+            for val in available_tags:
+                arr = np.asarray(tag_lists[val], dtype=float)
+                if arr.size > 0:
+                    QC.plot_variant_hist(arr, val, f'{val}_{i}', chr_dir)
 
 
 class Processing:
     """Description:
-    contains functions regarding processing and editing genotypes and phenotypes""" 
+    contains functions regarding processing and editing genotypes and phenotypes"""
 
     def load_pheno(pheno_file):
         """Description:
@@ -1105,7 +1199,7 @@ class Processing:
     def make_uniform(l1, l2, diff1, diff2, df, subset, snp_file, File, string, Log):
         """Description:
         removes excess individuals from both VCF and csv file, returns adjusted phenotype data as dataframe"""
-        
+
         if len(l2) == len(l1):
             if set(l2) != set(l1):
                 Log.print_log(f'Not all individuals in {string} and genotype file match')
@@ -1125,7 +1219,7 @@ class Processing:
         """Description:
         prepares .fam file for editing, removes 5th column"""
 
-        fam = pd.read_csv(f'{subset2}.fam', index_col=0, header=None, sep="\s+")
+        fam = pd.read_csv(f'{subset2}.fam', index_col=0, header=None, sep=r"\s+")
         fam.index = fam.index.astype(str).str.strip()
         return fam.drop(fam.columns[4], axis=1)
 
@@ -1140,13 +1234,11 @@ class Processing:
             except IndexError:
                 msg = f'Selected {string}(s) not in {string} file'
                 raise_error(IndexError, msg, Log)
-        fam.fillna("NA", inplace=True)
-        fam2 = fam
-        fam2.dropna(axis=1, how="all", inplace=True)
+        fam2 = fam.dropna(axis=1, how="all")
         if len(fam2.columns) <= 4:
             msg = "Please make sure that the individual names don't contain any special characters/delimiters/spaces"
             raise_error(ValueError, msg, Log)
-        fam.to_csv(f'{subset2}.fam', sep=' ', header=False)
+        fam.to_csv(f'{subset2}.fam', sep=' ', header=False, na_rep="NA")
         Log.print_log(f'{string}(s) added to .fam file')
         return pheno_subset_new.columns.tolist()
 
@@ -1163,20 +1255,19 @@ class Processing:
                 msg = "Error: selected covariate(s) not in covariate file"
                 raise_error(IndexError, msg, Log)
         new["newindex"] = 1
-        new.set_index("newindex", inplace=True)
-        new.fillna("NA", inplace=True)
+        new = new.set_index("newindex")
         name = f'{subset2}.covariates.txt'
-        new.to_csv(name, sep=" ", header=False)
+        new.to_csv(name, sep=" ", header=False, na_rep="NA")
         return name
 
     def pca_analysis(subset2, pca, memory, threads, chrom):
         """Description:
         performs LD pruning and principal component analysis via plink"""
 
-        fam = pd.read_csv(f'{subset2}.fam', index_col=0, header=None, sep="\s+")
+        fam = pd.read_csv(f'{subset2}.fam', index_col=0, header=None, sep=r"\s+")
         n = fam.shape[0]
         del fam
-        
+
         for i in range(5):
             print(f'\nPruning iteration {str(i)}..')
             process = subprocess.run(['plink', '--bfile', subset2, '--mind', '1', '--indep-pairwise', '100', '10', str(pca), '--allow-no-sex', '--memory', str(memory),'--threads', str(threads), '--chr-set', str(chrom)])
@@ -1189,7 +1280,7 @@ class Processing:
         do_pca.stdout
         do_pca.check_returncode()
 
-        df = pd.read_csv(f'{subset2}.eigenvec', header=None, sep="\s+")
+        df = pd.read_csv(f'{subset2}.eigenvec', header=None, sep=r"\s+")
         df = df.drop([0,1], axis=1)
 
         df.to_csv(f'{subset2}.eigenvec', index=False, header=False,  sep=" " )
@@ -1203,7 +1294,7 @@ class Processing:
     def pca_analysis2(snp_file, n, memory, threads, chrom, list1, dir_temp):
         """Description:
         performs LD pruning and principal component analysis via plink"""
-        
+
         name = os.path.join(dir_temp, "vcf2gwas_geno_pca")
         string = "_"
         list2 = [l for l in list1 if string in l]
@@ -1224,9 +1315,9 @@ class Processing:
             else:
                 do_pca = subprocess.run(['plink', '--pca', str(n), '--vcf', snp_file, '--mind', '1', '--out', name, '--set-missing-var-ids', '@:#', '--allow-extra-chr', '0', '--memory', str(memory),'--threads', str(threads), '--chr-set', str(chrom)], stdout=subprocess.PIPE, text=True)
                 do_pca.stdout
-                do_pca.check_returncode()    
+                do_pca.check_returncode()
 
-        df = pd.read_csv(f'{name}.eigenvec', header=None, sep="\s+")
+        df = pd.read_csv(f'{name}.eigenvec', header=None, sep=r"\s+")
         while len(df.columns) > n+1:
             df = df.drop(df.columns[0], axis=1)
         cols = [""]
@@ -1284,10 +1375,10 @@ class Converter:
             n = [i for i in n if i != None]
             nr_list.append(n)
         nr_list = [int(char) for n in nr_list for char in n]
-        
+
         #check if any of these numbers is greater than the lenght of the set of chromosome names
         l = len(ls_set)
-        l2 = max(nr_list)
+        l2 = max(nr_list) if nr_list else 0
         if l >= l2:
             length = l
         else:
@@ -1340,49 +1431,50 @@ class Converter:
         """Description:
         Filters out SNPs with allele frequency below threshold via bcftools"""
 
-        if chr == None:
-            filtered = subprocess.run(['bcftools', 'view', '-m2', '-M2', '-v', 'snps', '-q', f'{str(min_af)}:minor', subset, '-Oz', '-o', subset2], stdout=subprocess.PIPE, text=True)
-            filtered.stdout
-            filtered.check_returncode()
-        else:
-            filtered = subprocess.run(['bcftools', 'view', "-r", chr, '-m2', '-M2', '-v', 'snps', '-q', f'{str(min_af)}:minor', subset, '-Oz', '-o', subset2], stdout=subprocess.PIPE, text=True) 
-            filtered.stdout
-            filtered.check_returncode()
+        cmd = ['bcftools', 'view']
+        if chr is not None:
+            cmd.extend(['-r', chr])
+        cmd.extend(['-m2', '-M2', '-v', 'snps', '-q', f'{str(min_af)}:minor', subset, '-Oz', '-o', subset2])
+        _run_subprocess(cmd, "bcftools view")
 
-    def make_bed(subset2, chrom, memory, threads, list1):
+    def make_bed(subset2, chrom, memory, threads, list1, sex_file=None, split_par=None):
         """Description:
         converts VCF file to PLINK BED files via plink2"""
 
-        string = "_"
-        list2 = [l for l in list1 if string in l]
-        if list2 != []:
-            if chrom <= 24:
-                make_bed = subprocess.run(['plink2', '--vcf', f'{subset2}.vcf.gz', '--make-bed', '--out', subset2, '--mind', '1', '--set-missing-var-ids', '@:#\$r,\$a', '--allow-extra-chr', '--double-id', '--memory', str(memory),'--threads', str(threads)], stdout=subprocess.PIPE, text=True)
-                make_bed.stdout
-                make_bed.check_returncode()
-            elif chrom <= 95:    
-                make_bed = subprocess.run(['plink2', '--vcf', f'{subset2}.vcf.gz', '--make-bed', '--out', subset2, '--mind', '1', '--set-missing-var-ids', '@:#\$r,\$a', '--allow-extra-chr', '--double-id', '--memory', str(memory),'--threads', str(threads), '--chr-set', str(chrom)], stdout=subprocess.PIPE, text=True)
-                make_bed.stdout
-                make_bed.check_returncode()
-            else:
-                make_bed = subprocess.run(['plink2', '--vcf', f'{subset2}.vcf.gz', '--make-bed', '--out', subset2, '--mind', '1', '--set-missing-var-ids', '@:#\$r,\$a', '--allow-extra-chr', '--double-id', '--memory', str(memory),'--threads', str(threads)], stdout=subprocess.PIPE, text=True)
-                make_bed.stdout
-                make_bed.check_returncode()
-        else:
-            #make_bed = subprocess.run(['plink', '--dummy', '15000', '2000000', '--make-bed', '--out', subset2, '--mind', '1', '--set-missing-var-ids', '@:#', '--allow-extra-chr', '--memory', str(memory),'--threads', str(threads), '--chr-set', str(chrom)], stdout=subprocess.PIPE, text=True)
-            if chrom <= 24:            
-                make_bed = subprocess.run(['plink2', '--vcf', f'{subset2}.vcf.gz', '--make-bed', '--out', subset2, '--mind', '1', '--set-missing-var-ids', '@:#\$r,\$a', '--allow-extra-chr', '--double-id', '--memory', str(memory),'--threads', str(threads)], stdout=subprocess.PIPE, text=True)            
-                make_bed.stdout
-                make_bed.check_returncode()                
-            elif chrom <= 95:
-                make_bed = subprocess.run(['plink2', '--vcf', f'{subset2}.vcf.gz', '--make-bed', '--out', subset2, '--mind', '1', '--set-missing-var-ids', '@:#\$r,\$a', '--allow-extra-chr', '--double-id', '--memory', str(memory),'--threads', str(threads), '--chr-set', str(chrom)], stdout=subprocess.PIPE, text=True)
-                make_bed.stdout
-                make_bed.check_returncode()
-            else:
-                make_bed = subprocess.run(['plink2', '--vcf', f'{subset2}.vcf.gz', '--make-bed', '--out', subset2, '--mind', '1', '--set-missing-var-ids', '@:#\$r,\$a', '--allow-extra-chr', '--double-id', '--memory', str(memory),'--threads', str(threads)], stdout=subprocess.PIPE, text=True)            
-                make_bed.stdout
-                make_bed.check_returncode()
-        
+        cmd = [
+            'plink2',
+            '--vcf', f'{subset2}.vcf.gz',
+            '--make-bed',
+            '--out', subset2,
+            '--mind', '1',
+            '--set-missing-var-ids', '@:#$r,$a',
+            '--allow-extra-chr',
+            '--double-id',
+            '--memory', str(memory),
+            '--threads', str(threads),
+        ]
+        if chrom > 24:
+            cmd.extend(['--chr-set', str(min(chrom, 95))])
+        if sex_file:
+            cmd.extend(['--update-sex', sex_file])
+        if split_par:
+            cmd.extend(['--split-par', split_par])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()
+            stdout = (proc.stdout or "").strip()
+            detail = stderr or stdout or f"exit code {proc.returncode}"
+            hint = ""
+            if "no sex information" in detail.lower() or "--update-sex" in detail.lower():
+                hint = (
+                    "\nHint: Your VCF contains sex chromosomes (e.g., chrX/chrY). "
+                    "Supply sample sex via '--sex-file <file>' (and optionally '--split-par b38' for human data), "
+                    "or restrict to autosomes with '-chr'."
+                )
+            print(f"plink2 failed (exit code {proc.returncode}): {detail}{hint}", file=sys.stderr)
+            proc.check_returncode()
+
     def remove_files(subset, File, subset2, snp_file):
         """Description:
         removes no longer needed files"""
@@ -1407,7 +1499,7 @@ class Converter:
     def remove_covar(covar):
         """Description:
         removes temporary covariates file"""
-        
+
         if covar != None:
             try:
                 os.remove(f'sub_{covar}')
@@ -1426,16 +1518,16 @@ class Gemma:
         file.close()
 
     def write_gemma_ind(path, prefix, dir_temp):
-        file = open(os.path.join(path, f'{prefix}.log.txt'), "r")
+        file = open(os.path.join(path, f'{prefix}.log.txt'))
         lines = file.readlines()
         file.close()
         lines = [i.rstrip() for i in lines]
-        
+        n = 0
         for l in lines:
             if l.startswith("## number of analyzed individuals"):
                 n = [int(s) for s in l.split() if s.isdigit()]
                 n = listtostring(n)
-        
+
         file = open(os.path.join(dir_temp, "vcf2gwas_ind_gemma.txt"), 'a')
         file.write(f'{n}\n')
         file.close()
@@ -1443,21 +1535,29 @@ class Gemma:
         file.write(f'Individuals used for analysis by GEMMA: {n}\n')
         file.close()
 
+    @staticmethod
+    def _run_gemma_cmd(command, Log):
+        process = subprocess.run(command, stderr=subprocess.PIPE, text=True)
+        if process.stderr:
+            print(process.stderr, file=sys.stderr, end="")
+            if process.returncode != 0:
+                Log.error_log(process.stderr.strip())
+        return process
+
     def insert_N(N, command, x):
         for n in reversed(N):
             command.insert(x, str(n))
         return command
-    
+
     def rel_matrix(prefix, Log, covar_file_name, pc_prefix, model='-gk', n='1'):
         """Description:
         creates relatedness matrix and sets filename variable"""
 
         Log.print_log('Creating relatedness matrix..')
-        # comment out following lines for testing if file is already in output
         if covar_file_name == None:
-            process = subprocess.run(['gemma', '-bfile', prefix, model, n, '-o', prefix, '-outdir', "."])
+            process = Gemma._run_gemma_cmd(['gemma', '-bfile', prefix, model, n, '-o', prefix, '-outdir', "."], Log)
         else:
-            process = subprocess.run(['gemma', '-bfile', prefix, model, n, '-c', covar_file_name, '-o', prefix, '-outdir', "."])
+            process = Gemma._run_gemma_cmd(['gemma', '-bfile', prefix, model, n, '-c', covar_file_name, '-o', prefix, '-outdir', "."], Log)
         code = str(process.returncode)
         if code == "0":
             Log.print_log("Relatedness matrix created successfully")
@@ -1474,14 +1574,10 @@ class Gemma:
         Log.print_log('Calculating linear model..')
         if covar_file_name == None:
             command = ['gemma', '-bfile', prefix, model, n, '-n', '-o', prefix2, '-outdir', path]
-            command = Gemma.insert_N(N, command, 6)
-            process = subprocess.run(command)
-            #process = subprocess.run(['gemma', '-bfile', prefix, model, n, '-n', N, '-o', prefix2, '-outdir', path])
         else:
             command = ['gemma', '-bfile', prefix, model, n, '-n', '-c', covar_file_name, '-o', prefix2, '-outdir', path]
-            command = Gemma.insert_N(N, command, 6)
-            process = subprocess.run(command)
-            #process = subprocess.run(['gemma', '-bfile', prefix, model, n, '-n', N, '-c', covar_file_name, '-o', prefix2, '-outdir', path])
+        command = Gemma.insert_N(N, command, 6)
+        process = Gemma._run_gemma_cmd(command, Log)
         code = str(process.returncode)
         Gemma.write_returncodes(code, pc_prefix, dir_temp)
         if code == "0":
@@ -1494,7 +1590,7 @@ class Gemma:
         performs eigen-decomposition of relatedness matrix"""
 
         Log.print_log('Decomposing relatedness matrix..')
-        process = subprocess.run(['gemma', '-bfile', prefix, '-k', filename, model, '-o', prefix, '-outdir', "."])
+        process = Gemma._run_gemma_cmd(['gemma', '-bfile', prefix, '-k', filename, model, '-o', prefix, '-outdir', "."], Log)
         code = str(process.returncode)
         Gemma.write_returncodes(code, pc_prefix, dir_temp)
         if code == "0":
@@ -1510,24 +1606,17 @@ class Gemma:
             if pca != None:
                 command = ['gemma', '-bfile', prefix, '-d', filename2, '-u', filename, model, n, '-n', '-o', prefix2, '-outdir', path]
                 command = Gemma.insert_N(N, command, 10)
-                process = subprocess.run(command)
-                #process = subprocess.run(['gemma', '-bfile', prefix, '-d', filename2, '-u', filename, model, n, '-n', N, '-o', prefix2, '-outdir', path])
             else:
                 command = ['gemma', '-bfile', prefix, '-k', filename, model, n, '-n', '-o', prefix2, '-outdir', path]
                 command = Gemma.insert_N(N, command, 8)
-                process = subprocess.run(command)
-                #process = subprocess.run(['gemma', '-bfile', prefix, '-k', filename, model, n, '-n', N, '-o', prefix2, '-outdir', path])
         else:
             if pca != None:
                 command = ['gemma', '-bfile', prefix, '-d', filename2, '-u', filename, model, n, '-n', "-c", covar_file_name, '-o', prefix2, '-outdir', path]
                 command = Gemma.insert_N(N, command, 10)
-                process = subprocess.run(command)
-                #process = subprocess.run(['gemma', '-bfile', prefix, '-d', filename2, '-u', filename, model, n, '-n', N, "-c", covar_file_name, '-o', prefix2, '-outdir', path])
             else:
                 command = ['gemma', '-bfile', prefix, '-k', filename, model, n, '-n', "-c", covar_file_name,'-o', prefix2, '-outdir', path]
                 command = Gemma.insert_N(N, command, 8)
-                process = subprocess.run(command)
-                #process = subprocess.run(['gemma', '-bfile', prefix, '-k', filename, model, n, '-n', N, "-c", covar_file_name,'-o', prefix2, '-outdir', path])
+        process = Gemma._run_gemma_cmd(command, Log)
         code = str(process.returncode)
         Gemma.write_returncodes(code, pc_prefix, dir_temp)
         if code == "0":
@@ -1542,8 +1631,7 @@ class Gemma:
         Log.print_log('Calculating bayesian sparse linear mixed model..')
         command = ['gemma', '-bfile', prefix, model, n, '-n', '-w', burn, '-s', sampling, '-smax', snpmax, '-o', prefix2, '-outdir', path]
         command = Gemma.insert_N(N, command, 6)
-        process = subprocess.run(command)
-        #process = subprocess.run(['gemma', '-bfile', prefix, model, n, '-n', N, '-w', burn, '-s', sampling, '-smax', snpmax, '-o', prefix2, '-outdir', path])
+        process = Gemma._run_gemma_cmd(command, Log)
         code = str(process.returncode)
         Gemma.write_returncodes(code, pc_prefix, dir_temp)
         if code == "0":
@@ -1600,7 +1688,7 @@ class Post_analysis:
 
     def check_return_codes(pc_prefix, dir_temp):
 
-        code_file = open(os.path.join(dir_temp, f"vcf2gwas_process_report_{pc_prefix}.txt"), 'r')
+        code_file = open(os.path.join(dir_temp, f"vcf2gwas_process_report_{pc_prefix}.txt"))
         code_file_str = code_file.read()
         if "0" not in code_file_str:
             code_file.close()
@@ -1611,11 +1699,11 @@ class Post_analysis:
     def get_gemma_success(l1, l2, l3, l4, lr, dir_temp):
 
         indexes = []
-        file = open(os.path.join(dir_temp, "vcf2gwas_gemma_fail.txt"), 'r')
+        file = open(os.path.join(dir_temp, "vcf2gwas_gemma_fail.txt"))
         lines = file.readlines()
         file.close()
         rm_list = [i.rstrip() for i in lines]
-        
+
         for i in range(len(l1)):
             for x in rm_list:
                 if x == l1[i]:
@@ -1639,16 +1727,19 @@ class Post_analysis:
         formats dataframe for manhattan plot
         based on: https://github.com/Pudkip/Pyhattan/blob/master/Pyhattan/__init__.py"""
 
-        data = pd.read_table(os.path.join(path, f'{prefix}.{case}.txt'), sep = sep)
-        data = data[data[pcol] > 0.00000000000000000001]
-        data['-log10(p_value)'] = -np.log10(data[pcol])
+        data = pd.read_table(os.path.join(path, f'{prefix}.{case}.txt'), sep=sep)
+        data[pcol] = pd.to_numeric(data[pcol], errors='coerce')
+        data = data.replace([np.inf, -np.inf], np.nan)
+        data = data[data[pcol].notna() & (data[pcol] > 0)]
+        clipped = np.clip(data[pcol].to_numpy(dtype=float), np.finfo(float).tiny, None)
+        data['-log10(p_value)'] = -np.log10(clipped)
         data = data[data['-log10(p_value)'].notna()]
         data[chromosome] = data[chromosome].astype('category')
         data['ind'] = range(len(data))
-        data_grouped = data.groupby((chromosome))
+        data_grouped = data.groupby(chromosome, observed=True)
         return data, data_grouped
 
-    def manh_plot(df, dir_temp, Log, prefix, pcol, path, sigval, x, nolabel, colors = ['#4C72B0', '#C44E52'], refSNP = False):
+    def manh_plot(df, dir_temp, Log, prefix, pcol, path, sigval, x, nolabel, colors = ['#4C72B0', '#C44E52'], refSNP = False, correction = "bonferroni"):
         """Description:
         creates manhattan plot from prepared dataframe and saves plot
         based on: https://github.com/Pudkip/Pyhattan/blob/master/Pyhattan/__init__.py"""
@@ -1673,7 +1764,7 @@ class Post_analysis:
             for num, (name, group) in enumerate(data_grouped):
                 group.plot(kind='scatter', x='ind', y='-log10(p_value)', color=colors[num % len(colors)], ax=ax, s=fontsize3)
                 x_labels.append(name)
-                x_labels_pos.append((group['ind'].iloc[-1] - (group['ind'].iloc[-1] - group['ind'].iloc[0]) / 2))
+                x_labels_pos.append(group['ind'].iloc[-1] - (group['ind'].iloc[-1] - group['ind'].iloc[0]) / 2)
 
             ax.set_xticks(x_labels_pos)
             ax.set_xticklabels(x_labels)
@@ -1686,25 +1777,71 @@ class Post_analysis:
             plt.yticks(fontsize=fontsize2, fontweight="bold")
             np.random.seed(0)
 
-            # Bonferroni correction
-            if sigval != None:
+            # Multiple testing correction / significance threshold
+            if sigval is not None:
                 sig_level = sigval
-            if sigval == None and x != 0:
+            elif correction == "fdr" and pcol not in ("gamma", "eff"):
+                raw_pvals = data[pcol].to_numpy(dtype=float)
+                qvals = benjamini_hochberg(raw_pvals)
+                data['FDR_corrected'] = qvals
+                reject = qvals <= 0.05
+                if np.any(reject):
+                    sig_level = float(np.max(raw_pvals[reject]))
+                    sigval = float(-np.log10(max(sig_level, np.finfo(float).tiny)))
+                    Log.print_log(
+                        f'FDR (Benjamini-Hochberg) correction applied, threshold set at -log10(p) = {sigval:.2f} '
+                        f'(p = {np.format_float_scientific(sig_level, precision=2)})'
+                    )
+                else:
+                    sig_level = 0.0
+                    sigval = 0
+                    Log.print_log('FDR (Benjamini-Hochberg) correction applied: no SNPs passed FDR <= 0.05')
+            elif x != 0:
                 sig_level = (0.05 / x)
-                sigval = -np.log10(sig_level)
+                sigval = float(-np.log10(sig_level))
+                if pcol not in ("gamma", "eff"):
+                    Log.print_log(
+                        f'Bonferroni correction applied, threshold set at -log10(p) = {sigval:.2f} '
+                        f'(p = {np.format_float_scientific(sig_level, precision=2)})'
+                    )
+            else:
+                sigval = 0
 
-            if refSNP:
-                for index, row in data.iterrows():
-                    if sigval > 0:
-                        if row['-log10(p_value)'] >= sigval:
-                            n += 1
-                            if nolabel == False:                  
-                                texts.append(plt.text(index, row['-log10(p_value)']+np.random.random()/100, str(row[refSNP]), fontsize="medium", fontweight="bold"))
-                if sigval > 0:
-                    plt.axhline(y=sigval, color='black', linestyle='-', linewidth = fontsize6)
-                    Log.print_log(f'Number of significant SNPs: {n} \nLevel of significance: {np.format_float_scientific(sig_level, precision=2)} \nNumber of total SNPs: {x}')
-                    if nolabel == False:
-                        adjust_text(texts, data.index.values, data['-log10(p_value)'].values, autoalign='y', ha='left', only_move={'text':'y'}, expand_text=(1.02, 1.02), expand_align=(1.02, 1.02), force_text=(0,0.7), lim=250, arrowprops=dict(arrowstyle="-", color='k', lw=0.5, alpha=0.6))
+            if refSNP and sigval > 0:
+                sig_rows = data[data['-log10(p_value)'] >= sigval]
+                n = int(len(sig_rows))
+                label_rows = sig_rows
+                max_labels = 50
+                if not nolabel and n > 0:
+                    if n > max_labels:
+                        label_rows = sig_rows.nlargest(max_labels, '-log10(p_value)')
+                        Log.print_log(f'Labeling top {max_labels} of {n} significant SNPs on Manhattan plot')
+                    for ind_val, y_val, label_val in zip(label_rows['ind'], label_rows['-log10(p_value)'], label_rows[refSNP]):
+                        texts.append(
+                            plt.text(
+                                ind_val,
+                                y_val + np.random.random() / 100,
+                                str(label_val),
+                                fontsize="medium",
+                                fontweight="bold",
+                            )
+                        )
+                plt.axhline(y=sigval, color='black', linestyle='-', linewidth=fontsize6)
+                Log.print_log(f'Number of significant SNPs: {n} \nLevel of significance: {np.format_float_scientific(sig_level, precision=2)} \nNumber of total SNPs: {x}')
+                if not nolabel and texts:
+                    _adjust_plot_texts(
+                        texts,
+                        label_rows['ind'].values,
+                        label_rows['-log10(p_value)'].values,
+                        autoalign='y',
+                        ha='left',
+                        only_move={'text': 'y'},
+                        expand_text=(1.02, 1.02),
+                        expand_align=(1.02, 1.02),
+                        force_text=(0, 0.7),
+                        lim=100,
+                        arrowprops=dict(arrowstyle="-", color='k', lw=0.5, alpha=0.6),
+                    )
 
             file_path = os.path.join(path, "manhattan")
             make_dir(file_path)
@@ -1737,7 +1874,7 @@ class Post_analysis:
         a = 3/8 if n <= 10 else 1/2
         try:
             n = (len(n))
-        except Exception as e:
+        except Exception:
             n = n
         l = []
         for i in range(n):
@@ -1750,8 +1887,12 @@ class Post_analysis:
         based on: https://github.com/stephenturner/qqman/blob/master/R/qq.R"""
 
         Log.print_log('Creating QQ-plot..')
-        df = df[df[pcol] > 0.0000000001]
-        df['-log10(p_value)'] = -np.log10(df[pcol])
+        df = df.copy()
+        df[pcol] = pd.to_numeric(df[pcol], errors='coerce')
+        df = df.replace([np.inf, -np.inf], np.nan)
+        df = df[df[pcol].notna() & (df[pcol] > 0)]
+        clipped = np.clip(df[pcol].to_numpy(dtype=float), np.finfo(float).tiny, None)
+        df['-log10(p_value)'] = -np.log10(clipped)
         df = df[df['-log10(p_value)'].notna()]
         if df.empty == True:
             Log.print_log("GEMMA couldn't calculate any meaningful values!")
@@ -1799,7 +1940,7 @@ class Post_analysis:
             l_sig = []
             new_df = df.copy()
             new_df = new_df.head(a)
-            new_df.dropna(axis=0, how="any", inplace=True)
+            new_df = new_df.dropna(axis=0, how="any")
             for i in ["chr", "rs", "ps", pcol]:
                 col = new_df[i].astype(str).tolist()
                 l.append(col)
@@ -1812,7 +1953,7 @@ class Post_analysis:
                 sig_df.columns = ["chr", "SNP_ID", "SNP_pos", "p_value", "phenotype"]
                 filename = os.path.join(path, f'sig_SNPs_{prefix}.csv')
                 sig_df.to_csv(filename, index=False)
-                file = open(os.path.join(dir_temp, f'vcf2gwas_summary_paths.txt'), 'a')
+                file = open(os.path.join(dir_temp, 'vcf2gwas_summary_paths.txt'), 'a')
                 file.write(f'{filename}\n')
                 file.close()
 
@@ -1828,7 +1969,7 @@ class Post_analysis:
             df.columns = multcols
             df.to_csv(os.path.join(path, f'{s}{pc_prefix}_{snp_prefix}.csv'), sep=',')
 
-    def run_postprocessing(top_ten, top_sig, top_all, Log, model, n, prefix2, path, n_top, i, sigval, nolabel, noplot, dir_temp):
+    def run_postprocessing(top_ten, top_sig, top_all, Log, model, n, prefix2, path, n_top, i, sigval, nolabel, noplot, dir_temp, correction="bonferroni"):
         """Description:
         runs post-processing dependent on input"""
 
@@ -1836,7 +1977,7 @@ class Post_analysis:
         if model in ("-lm", "-lmm"):
 
             pcol = Lin_models.set_pcol(n)
-            
+
             Log.print_log("Summarizing p-values..")
             for p in pcol:
                 df = Lin_models.load_df(prefix2, "assoc", path)
@@ -1855,14 +1996,14 @@ class Post_analysis:
                 n = 0
                 if noplot == False:
                     df3 = Lin_models.format_data(prefix2, "assoc", p, path)
-                    n = Lin_models.manh_plot(df3, dir_temp, Log, prefix2, p, path, sigval, x, nolabel, refSNP="rs")
+                    n = Lin_models.manh_plot(df3, dir_temp, Log, prefix2, p, path, sigval, x, nolabel, refSNP="rs", correction=correction)
                     Lin_models.qq_plot(df, p, prefix2, path, Log)
                 p_col = p
 
             Lin_models.make_top_list(df2, top_ten, top_sig, top_all, n_top, n, p_col, i, path, prefix2, dir_temp)
 
         elif model == "-bslmm":
-            # procedure based on steps outlined in: 
+            # procedure based on steps outlined in:
             # http://romainvilloutreix.alwaysdata.net/romainvilloutreix/wp-content/uploads/2017/01/gwas_gemma-2017-01-17.pdf
 
             ## get hyperparameters
@@ -1882,7 +2023,7 @@ class Post_analysis:
             Log.print_log("Summarizing parameters..")
             # load parameters
             df2 = Bslmm.load_df(prefix2, "param", path)
-            x = len(df.index)
+            x = len(df2.index)
             file = open(os.path.join(dir_temp, "vcf2gwas_snpcount_total.txt"), 'a')
             file.write(f'{x}\n')
             file.close()
@@ -1909,7 +2050,7 @@ class Post_analysis:
                 n = max([n1, n2])
 
             Bslmm.make_top_list(df3, top_ten, top_sig, top_all, n_top, n, "gamma", i, path, prefix2, dir_temp)
-        
+
         else:
             Log.print_log("No post-processing necessary!")
         Log.print_log(f'Analysis of {i} completed\n')
@@ -1955,7 +2096,7 @@ class Lin_models(Post_analysis):
 
 class Bslmm(Post_analysis):
     """Description:
-    Post-analysis subclass containing functions specific to analysis with bayesian model""" 
+    Post-analysis subclass containing functions specific to analysis with bayesian model"""
 
     def format_col(prefix, path):
         """Description:
@@ -2018,10 +2159,10 @@ class Bslmm(Post_analysis):
             sns.lineplot(data=df[i], ax=line)
             sns.histplot(df[i], ax=hist, kde=False)
             try:
-                sns.kdeplot(df[i], ax=dens)
-            except Exception as e:
+                sns.kdeplot(df[i], ax=dens, warn_singular=False)
+            except Exception:
                 pass
-            #save figures  
+            #save figures
             plt.savefig(os.path.join(path, "diagnostics", f'{prefix}_{i}_hyperparameter.png'))
             plt.close()
             Log.print_log(f'Plot of {i} saved in {os.path.join(path, "diagnostics")}')
@@ -2038,7 +2179,7 @@ class Bslmm(Post_analysis):
         df5 = df.sort_values(by="eff", ascending=False)
         # get variants with effect size > 0
         df6 = df5[df5["eff"] > 0]
-        # variants with the highest sparse effects 
+        # variants with the highest sparse effects
         # top 1% variants (above 99% quantile)
         top1 = df6[df6["eff"]>df6["eff"].quantile(0.99)]
         # top 0.1% variants (above 99.9% quantile)
@@ -2104,8 +2245,7 @@ class Summary:
         str_list = [[], [], []]
         filenames = []
         for s, t in zip(["top_SNPs", "sig_SNPs", "merge_SNPs"], ["Top SNPs", "Significant SNPs", "Merged (top + significant) SNPs"]):
-            dfnames = []
-            x = 1
+            dfs = []
             n = 0
             for prefix in prefix_list:
                 for file in os.listdir(path):
@@ -2113,26 +2253,21 @@ class Summary:
                         n += 1
                         filename = os.path.join(path, file)
                         try:
-                            globals()[f'df{x}'] = pd.read_csv(filename, header=[0,1], index_col=0, sep=',')
-                            temp = list(eval(f'df{x}').columns.get_level_values(1))
-                            globals()[f'df{x}'].loc[len(globals()[f'df{x}'])] = temp
-                            dfnames.append(f'df{x}')
-                            x += 1 
-                        except:
+                            df_item = pd.read_csv(filename, header=[0,1], index_col=0, sep=',').astype(object)
+                            temp = list(df_item.columns.get_level_values(1))
+                            df_item.loc[len(df_item)] = temp
+                            dfs.append(df_item)
+                        except Exception:
                             Log.print_log(f'No SNPs in {file}')
-            if dfnames == []:
+            if not dfs:
                 Log.print_log("No files to summarize!")
                 values = None
             else:
                 # concat the dataframes
-                if len(dfnames) == 1:
-                    dfx = eval(dfnames[0])
+                if len(dfs) == 1:
+                    dfx = dfs[0]
                 else:
-                    for i in range(len(dfnames)-1):
-                        a = i+1
-                        b = i+2
-                        globals()[f'df{b}'] = pd.concat([eval(f'df{a}'),eval(f'df{b}')])
-                        dfx = eval(f'df{b}')
+                    dfx = pd.concat(dfs)
                 # make lists from snp, pos and chr columns and remove nan
                 cols = dfx.columns
                 num = int(len(cols))
@@ -2145,21 +2280,21 @@ class Summary:
                 l4 = []
                 l5 = []
                 for i in x1:
-                    temp = dfx.iloc[:,i].astype(str).tolist()
+                    temp = dfx.iloc[:,i].dropna().astype(str).tolist()
                     l2.extend(temp)
                 for i in x2:
-                    temp = dfx.iloc[:,i].astype(str).tolist()
+                    temp = dfx.iloc[:,i].dropna().astype(str).tolist()
                     l3.extend(temp)
                 for i in x3:
-                    temp = dfx.iloc[:,i].astype(str).tolist()
+                    temp = dfx.iloc[:,i].dropna().astype(str).tolist()
                     l4.extend(temp)
                 for i in x4:
-                    temp = dfx.iloc[:,i].astype(str).tolist()
+                    temp = dfx.iloc[:,i].dropna().astype(str).tolist()
                     l5.extend(temp)
-                l2 = [i for i in l2 if i != "nan"]
-                l3 = [i for i in l3 if i != "nan"]
-                l4 = [i for i in l4 if i != "nan"]
-                l5 = [i for i in l5 if i != "nan"]
+                l2 = [i for i in l2 if i not in ("nan", "NaN", "None", "<NA>")]
+                l3 = [i for i in l3 if i not in ("nan", "NaN", "None", "<NA>")]
+                l4 = [i for i in l4 if i not in ("nan", "NaN", "None", "<NA>")]
+                l5 = [i for i in l5 if i not in ("nan", "NaN", "None", "<NA>")]
                 for i in [l2,l3,l4,l5]:
                     if "chr" in i:
                         l2_corr = i
@@ -2193,38 +2328,38 @@ class Summary:
                     msg = "Non-numerical values of p-values"
                     raise_error(ValueError, msg, Log)
                 values.columns = ["SNP_ID", "SNP_pos", "chr", "p_value"]
-                values.dropna(inplace=True)
+                values = values.dropna()
                 if values.empty == True:
-                        Log.print_log(str("No SNPs in the summarized files!"))
+                        Log.print_log("No SNPs in the summarized files!")
                 values_list = []
                 # remove unwanted SNPs
-                if len(x1) == 1 and len(dfnames) == 1:
+                if len(x1) == 1 and len(dfs) == 1:
                     values_list.append(values)
                 else:
                     # count occurrences of SNPs and filter
                     values["count"] = values["SNP_ID"].map(values["SNP_ID"].value_counts())
-                    values.drop_duplicates(subset="SNP_ID", inplace=True)
+                    values = values.drop_duplicates(subset="SNP_ID")
                     values.loc[values["count"] > 1, "p_value"] = np.nan
                     values2 = values.dropna(how="all")
-                    values2.reset_index(drop=True, inplace=True)
+                    values2 = values2.reset_index(drop=True)
                     values_list.append(values2)
                     # remove SNPs which occur only once
                     values = values.where(values["count"]>1)
-                    values.dropna(how="all", inplace=True)
-                    values.reset_index(drop=True, inplace=True)
+                    values = values.dropna(how="all")
+                    values = values.reset_index(drop=True)
                     try:
                         values[["SNP_pos", "count"]] = values[["SNP_pos", "count"]].astype(int)
                     except:
                         msg = "Couldn't format values as integer"
                         raise_error(ValueError, msg, Log)
                     try:
-                        values["chr"] = values["chr"].astype(int)   
+                        values["chr"] = values["chr"].astype(int)
                     except:
                         pass
                     try:
                         # plot SNP counts
                         y = values["count"]
-                        fig = plt.figure(figsize=(16,12))
+                        plt.figure(figsize=(16,12))
                         sns.scatterplot(data=values, x="SNP_ID", y="count", s=(fontsize*2))
                         sns.despine(offset=10)
                         plt.xticks(rotation=45, fontsize=fontsize4, fontweight="bold")
@@ -2234,7 +2369,7 @@ class Summary:
                         plt.savefig(os.path.join(path2, f'summarized_{s}{pc_prefix}_{snp_prefix}.png'))
                         plt.close()
                         values_list.append(values)
-                    except Exception as e:
+                    except Exception:
                         Log.print_log("No SNP occurred more than once")
                 # make list of phenoytpes where SNPs occurred and add as column
                 addstring = ["_complete", ""]
@@ -2263,16 +2398,14 @@ class Summary:
                     str_list[1].append(t)
                     str_list[2].append(addstring[c])
                     c += 1
-            for v in dfnames:
-                del globals()[v]
-            del dfnames
+            del dfs
         return filenames, str_list
 
     def gff_converter(f):
 
-        df = pd.read_csv(f, sep="\t", header=0, names=["chr", "source", "type", "start", "stop", "score", "strand", "phase", "attributes"], comment="#")
-        df.where(df["type"]=="gene", inplace=True)
-        df.dropna(how="any", inplace=True)
+        df = pd.read_csv(f, sep="\t", header=None, names=["chr", "source", "type", "start", "stop", "score", "strand", "phase", "attributes"], comment="#")
+        df = df.where(df["type"]=="gene")
+        df = df.dropna(how="any")
         df2 = pd.DataFrame(df.attributes.str.split(";").tolist())
         l_ID = []
         l_note = []
@@ -2289,7 +2422,7 @@ class Summary:
                     except:
                         pass
                 l.append(val)
-        
+
         l_note2 = [i for i in l_note if str(i) != "NaN"]
         if l_note2 == []:
             l_descr = []
@@ -2300,9 +2433,9 @@ class Summary:
                         if df2.iloc[row,col].lower().startswith("description"):
                             val = df2.iloc[row,col]
                             try:
-                                val = val.removeprefix(f'description=')
+                                val = val.removeprefix('description=')
                             except:
-                                val = val.removeprefix(f'Description=')
+                                val = val.removeprefix('Description=')
                     except:
                         pass
                 l_descr.append(val)
@@ -2311,8 +2444,8 @@ class Summary:
         df["ID"] = l_ID
         df["comment"] = l_note
         df["name"] = l_name
-        df.drop("attributes", axis=1, inplace=True)
-        df.replace("NaN", np.nan, inplace=True)
+        df = df.drop("attributes", axis=1)
+        df = df.replace("NaN", np.nan)
         df[["start", "stop"]] = df[["start", "stop"]].round().astype("int")
         df = df.reset_index(drop=True)
         return df
@@ -2344,7 +2477,7 @@ class Summary:
                 msg = "Please make sure that the chromosomes in the VCF and gene file have the same format"
                 raise ValueError(msg)
 
-        df["chr"].replace(chr_dict, inplace=True)
+        df["chr"] = df["chr"].replace(chr_dict)
         df = df[df["chr"].isin(chr_set)]
         return df
 
@@ -2352,7 +2485,7 @@ class Summary:
         """Description:
         takes dataframe of summarized SNPs, calculates distances to genes in gene input file and saves results in new file.
         Columns in gene file: start, stop, chr, name (optional), ID (optional), comment (optional)"""
-        
+
         Log.print_log("\nComparing SNPs to genes..")
         name_list = []
         name_list2 = []
@@ -2491,7 +2624,7 @@ class Summary:
                     values["gene_ID(down)"] = gene_ID_right
                     # sort and remove empty columns
                     values = values.sort_values(by=["gene_distance(up)","gene_distance(down)"])
-                    values.dropna(subset=["gene_distance(up)", "gene_distance(down)"], how="all", inplace=True)
+                    values = values.dropna(subset=["gene_distance(up)", "gene_distance(down)"], how="all")
                     try:
                         values["gene_distance(up)"] = values["gene_distance(up)"].astype("Int32")
                     except Exception:
@@ -2516,14 +2649,14 @@ class Summary:
                             multicols = [
                                 np.array(["", "", "", "", "Upstream gene", "Upstream gene", "Upstream gene", "Upstream gene", "", "Downstream gene", "Downstream gene", "Downstream gene", "Downstream gene"]),
                                 np.array(["SNP ID", "Chr", "Count", "Phenotype", "ID", "Comment", "Name", "Distance", "SNP position", "Distance", "Name", "Comment", "ID"])
-                            ]                        
+                            ]
                         values.columns = multicols
                     elif len(values.columns) == 14:
                         multicols = [
                             np.array(["", "", "", "", "", "Upstream gene", "Upstream gene", "Upstream gene", "Upstream gene", "", "Downstream gene", "Downstream gene", "Downstream gene", "Downstream gene"]),
                             np.array(["SNP ID", "Chr", "Count", "Phenotype", "p-value", "ID", "Comment", "Name", "Distance", "SNP position", "Distance", "Name", "Comment", "ID"])
                         ]
-                        values.columns = multicols                     
+                        values.columns = multicols
                     #save file
                     if values.empty:
                         Log.print_log("Info: No SNPs could be compared to genes, please check the species or gene file selection")
@@ -2539,7 +2672,7 @@ class Summary:
         return files, (name_list, name_list2)
 
     def pheno_summary(filenames, filenames2, str_list, path, phenos, name_list, snp_prefix):
-        
+
         filenames2 = list(set(filenames2))
         name_list = list(set(name_list))
         name_list2 = []
@@ -2594,12 +2727,12 @@ class Summary:
                 name_list2 = [item for sublist in name_list2 for item in sublist]
                 for lst, n_lst in zip(results3, name_list2):
                     df_new[f'Gene hits ({n_lst})'] = lst
-                    name_new = f'Summary_compared+{os.path.split(name)[1]}'       
+                    name_new = f'Summary_compared+{os.path.split(name)[1]}'
             df_new.to_csv(os.path.join(path, name_new) , index=False)
 
     def ind_summary(path, filenames, str_list, dir_temp):
-        
-        file = open(os.path.join(dir_temp, "vcf2gwas_summary_paths.txt"), "r")
+
+        file = open(os.path.join(dir_temp, "vcf2gwas_summary_paths.txt"))
         lines = file.readlines()
         file.close()
         lines = [i.rstrip() for i in lines]
@@ -2652,10 +2785,10 @@ class Summary:
                     os.remove(file)
                     for key in file_dict:
                         df_new = df.copy()
-                        df_new.drop(df_new[df_new.loc[:, pd.IndexSlice[:, "Phenotype"]].values != file_dict[key]].index, inplace=True)
+                        df_new = df_new.drop(df_new[df_new.loc[:, pd.IndexSlice[:, "Phenotype"]].values != file_dict[key]].index)
                         for n in df_new.columns.get_level_values(0):
                             if n.startswith("Unnamed"):
-                                df_new.rename(columns={n : ""}, inplace=True)
+                                df_new = df_new.rename(columns={n : ""})
                         file_name_path = os.path.split(key)[0]
                         file_name = os.path.split(key)[1]
                         file_name = f'compared_{name}_{file_name}'
@@ -2719,14 +2852,14 @@ class pheno_transformation:
             hellinger: square-root after transformation by total
             log: return ln(x + 1) which automatically returns 0 if x = 0
             pa: convert to binary presence/absence
-            wisconsin: the standard transformation, first by column maxima then by 
+            wisconsin: the standard transformation, first by column maxima then by
                 row totals (default)
         axis: which axis should undergo transformation.
             axis = 0 applies down columns
             axis = 1 applies across rows (default)
         breakNA: should the process halt if the matrix contains any NAs?
             if False, then NA's are ignored during transformations
-        
+
         Example
         --------
         import ecopy as ep
@@ -2744,7 +2877,7 @@ class pheno_transformation:
             msg = 'Axis argument must be either 0 or 1'
             raise ValueError(msg)
         if method not in ['total', 'max', 'normalize', 'range', 'standardize', 'hellinger', 'log', 'logp1', 'pa', 'wisconsin']:
-            msg = '{0} not an accepted method'.format(method)
+            msg = f'{method} not an accepted method'
             raise ValueError(msg)
         if isinstance(x, pd.DataFrame):
             if breakNA:
@@ -2775,12 +2908,16 @@ class pheno_transformation:
                 if ((z > 0) & (z < 1)).any().any():
                     msg = 'Log of values between 0 and 1 will return negative numbers\nwhich cannot be used in subsequent distance calculations'
                     raise ValueError(msg)
-                data = z.applymap(lambda y: np.log(y+1))
+                data = np.log1p(z)
             if method=='logp1':
                 if ((z > 0) & (z < 1)).any().any():
                     msg = 'Log of values between 0 and 1 will return negative numbers\nwhich cannot be used in subsequent distance calculations'
                     raise ValueError(msg)
-                data = z.applymap(lambda y: np.log(y) + 1 if y>0 else 0)
+                data = pd.DataFrame(
+                    np.where(z > 0, np.log(np.where(z > 0, z, 1.0)) + 1.0, 0.0),
+                    index=z.index,
+                    columns=z.columns,
+                )
             if method=='wisconsin':
                 data = z.apply(pheno_transformation.maxTrans, axis=0)
                 data = data.apply(pheno_transformation.totalTrans, axis=1)

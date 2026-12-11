@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install --upgrade pip ruff
+      - name: Run ruff
+        run: ruff check vcf2gwas tests
+
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and dev dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev]"
+      - name: Run unit tests
+        run: pytest -v -m "not integration"
+
+  integration-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: vcf2gwas/environment.yml
+          environment-name: vcf2gwas
+          cache-environment: true
+      - name: Install vcf2gwas and pytest into conda env
+        shell: bash -el {0}
+        run: |
+          micromamba activate vcf2gwas
+          pip install --no-deps --no-build-isolation .
+          pip install pytest
+      - name: Run integration tests
+        shell: bash -el {0}
+        run: |
+          micromamba activate vcf2gwas
+          pytest -v -m integration
+      - name: Run CLI example smoke test
+        shell: bash -el {0}
+        run: |
+          micromamba activate vcf2gwas
+          mkdir -p /tmp/vcf2gwas-smoke
+          cd /tmp/vcf2gwas-smoke
+          vcf2gwas -v test
+
+  package-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*

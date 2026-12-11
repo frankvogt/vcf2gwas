@@ -21,17 +21,28 @@ along with vcf2gwas.  If not, see <https://www.gnu.org/licenses/>.
 
 import argparse
 import os
-import subprocess
-import multiprocessing as mp
 
-try:
-    from psutil import virtual_memory
-except ModuleNotFoundError:
-    subprocess.run(["conda", "install", "-c", "anaconda", "psutil==5.9*"])
-    from psutil import virtual_memory
+import psutil
+
+from vcf2gwas import __version__
+
+
+def get_default_memory_mb() -> int:
+    """Return half of system RAM in MB, with a safe fallback for restricted environments."""
+    try:
+        mem_mb = int(((psutil.virtual_memory().total / 1e9) // 2) * 1e3)
+        return max(1000, mem_mb)
+    except Exception:
+        return 4000
+
+
+def get_default_threads() -> int:
+    """Return available logical CPU count minus one, clamped to at least 1."""
+    return max(1, (os.cpu_count() or 1) - 1)
+
 
 def set_version_number():
-    return "0.8.9"
+    return __version__
 
 def delete_string(args, strings):
 
@@ -51,7 +62,7 @@ def getArgs(argv=None):
 
     # Options with variable input
     parser.add_argument(
-        '--version', action='version', version='%(prog)s Version {}'.format(version)
+        '--version', action='version', version=f'%(prog)s Version {version}'
     )
     parser.add_argument(
         '--timestamp', type=str
@@ -60,63 +71,63 @@ def getArgs(argv=None):
         "-v", "--vcf", metavar="<filename>", required=True, type=str, help="(required) Genotype .vcf or .vcf.gz filename"
     )
     parser.add_argument(
-        "-pf", "--pfile", metavar="<filename>", action="append", type=str, 
+        "-pf", "--pfile", metavar="<filename>", action="append", type=str,
         help="specify phenotype filename \ncomma separated .csv file \nfirst column individuals, second column and onwards phenotypes"
     )
     parser.add_argument(
-        "-cf", "--cfile", metavar="<filename>", type=str, 
+        "-cf", "--cfile", metavar="<filename>", type=str,
         help="To extract principal components from the VCF file, type 'PCA' \nOR \nspecify covariate filename \ncomma separated .csv file \nfirst column individuals, second column and onwards covariates"
     )
     parser.add_argument(
-        "-p", "--pheno", metavar="<int/str>", action="append", type=str, 
+        "-p", "--pheno", metavar="<int/str>", action="append", type=str,
         help="if 'PCA' selected with the -cf/--cfile option, set the amount of PCs used for analysis \nelse: specify phenotypes used for analysis: \n type phenotype name \nOR \n '1' selects first phenotype from phenotype file (second column),\n '2' the second phenotype (third column) and so on"
     )
     parser.add_argument(
-        "-c", "--covar", metavar="<int/str>", action="append", type=str, 
+        "-c", "--covar", metavar="<int/str>", action="append", type=str,
         help="specify covariates used for analysis: \n type covariate name \nOR \n '1' selects first covariate from covariate file (second column),\n '2' the second covariate (third column) and so on"
     )
     parser.add_argument(
-        "-gf", "--genefile", metavar="<filename>", action="append", type=str, 
+        "-gf", "--genefile", metavar="<filename>", action="append", type=str,
         help= "specify gene file name OR one of the abbreviations for common species \nresulting SNPs from analysis will be compared to these genes \n GFF3 formatted .gff file \nOR \n comma separated .csv file \n file must contain at least three columns: \n  -'chr' column containing chromosome value (same format as in VCF file \n  -'start' column containing start position of gene \n  -'stop' column containing stop position of gene \nfor further formatting information, please refer to the manual"
     )
     parser.add_argument(
-        "-gt", "--genethresh", metavar="<int>", type=int, default=100000, 
+        "-gt", "--genethresh", metavar="<int>", type=int, default=100000,
         help="set gene distance threshold when comparing genes (in bp) (default: %(default)s) \nonly SNPs with distances below threshold will be considered for comparison of each gene"
     )
     parser.add_argument(
-        "-q", "--minaf", metavar="<float>", type=float, default=0.01, 
+        "-q", "--minaf", metavar="<float>", type=float, default=0.01,
         help="minimum minor allele frequency (MAF) of sites to be used (default: %(default)s) \ninput value needs to be a value between 0.0 and 1.0 "
     )
     parser.add_argument(
-        "-chr", "--chromosome", metavar="<int/str>", action="append", type=str, 
+        "-chr", "--chromosome", metavar="<int/str>", action="append", type=str,
         help="specify chromosomes for analysis \nby default, all chromosomes will be analyzed \ninput value has to be in the same format as the CHROM value in the VCF file"
     )
     parser.add_argument(
-        "-ts", "--topsnp", metavar="<int>", type=int, default=15, 
+        "-ts", "--topsnp", metavar="<int>", type=int, default=15,
         help="number of top SNPs of each phenotype to be summarized (default: %(default)s) \nafter analysis the specified amount of top SNPs from each phenotype will be considered"
     )
     parser.add_argument(
-        "-M", "--memory", metavar="<int>", type=int, default=int(((virtual_memory().total/1e9)//2)*1e3), 
+        "-M", "--memory", metavar="<int>", type=int, default=get_default_memory_mb(),
         help="set memory usage (in MB) \nif not specified, half of total memory will be used (%(default)s MB)"
     )
     parser.add_argument(
-        "-T", "--threads", metavar="<int>", type=int, default=mp.cpu_count()-1, 
+        "-T", "--threads", metavar="<int>", type=int, default=get_default_threads(),
         help="set core usage \nif not specified, all available logical cores minus 1 will be used (%(default)s cores)"
     )
     parser.add_argument(
-        "-k", "--relmatrix", metavar="<filename>", type=str, 
+        "-k", "--relmatrix", metavar="<filename>", type=str,
         help="specify relatedness matrix file name \nfor formatting details please refer to the manual"
     )
     parser.add_argument(
-        "-P", "--PCA", metavar="<int>", type=int, nargs="?", const=2, 
+        "-P", "--PCA", metavar="<int>", type=int, nargs="?", const=2,
         help="perform PCA on phenotypes and use resulting PCs as phenotypes for GEMMA analysis \noptional: set amount of PCs to be calculated (default: %(const)s) \nrecommended amount of PCs: 2 - 10"
     )
     parser.add_argument(
-        "-U", "--UMAP", metavar="<int>", type=int, nargs="?", const=2, 
+        "-U", "--UMAP", metavar="<int>", type=int, nargs="?", const=2,
         help="perform UMAP on phenotypes and use resulting embeddings as phenotypes for GEMMA analysis \noptional: set amount of embeddings to be calculated (default: %(const)s) \nrecommended amount of embeddings: 1 - 5"
     )
     parser.add_argument(
-        "-um", "--umapmetric", metavar="<str>", type=str, default="euclidean", choices=["euclidean", "manhattan", "braycurtis", "cosine", "hamming", "jaccard", "hellinger"], 
+        "-um", "--umapmetric", metavar="<str>", type=str, default="euclidean", choices=["euclidean", "manhattan", "braycurtis", "cosine", "hamming", "jaccard", "hellinger"],
         help="choose the metric for UMAP to use to compute the distances in high dimensional space \nDefault: %(default)s \nAvailable metrics: %(choices)s"
     )
     parser.add_argument(
@@ -124,12 +135,24 @@ def getArgs(argv=None):
         help="transform the input phenotype file \napplies the selected metric across rows \nDefault: %(const)s \nAvailable metrics: %(choices)s"
     )
     parser.add_argument(
-        "-KC", "--kcpca", metavar="<float>", nargs='?', const=0.5, type=float, 
+        "-KC", "--kcpca", metavar="<float>", nargs='?', const=0.5, type=float,
         help="Kinship calculation via principal component analysis instead of GEMMA's internal method \noptional: r-squared threshold for LD pruning (default: %(const)s)"
-    )    
+    )
     parser.add_argument(
-        "-sv", "--sigval", metavar="<float>", type=float, 
+        "-sv", "--sigval", metavar="<float>", type=float,
         help="set value where to draw significant line in manhattan plot \n<int> represents -log10(1e-<int>) \ndefault: Bonferroni corrected with total amount of SNPs used for analysis \nset <int> to '0' to disable line"
+    )
+    parser.add_argument(
+        "-cm", "--correction", metavar="<method>", type=str, choices=["bonferroni", "fdr"], default="bonferroni",
+        help="multiple testing correction method to use for significance threshold \noptions: 'bonferroni' (default) or 'fdr' (Benjamini-Hochberg)"
+    )
+    parser.add_argument(
+        "--sex-file", metavar="<filename>", type=str, default=None,
+        help="optional PLINK2 --update-sex file for datasets containing sex chromosomes (chrX/chrY)"
+    )
+    parser.add_argument(
+        "--split-par", metavar="<build>", type=str, default=None,
+        help="optional PLINK2 --split-par build code (e.g. b37, b38, hg19, hg38) for human chrX pseudoautosomal regions"
     )
     parser.add_argument(
         "-w", "--burn", metavar="<int>", type=int, default=100000,
@@ -144,44 +167,44 @@ def getArgs(argv=None):
         help="specify maximum value for 'gamma' when using BSLMM model \ndefault: %(default)s"
     )
     parser.add_argument(
-        "-fs", "--fontsize", metavar="<int>", type=int, default=26, 
+        "-fs", "--fontsize", metavar="<int>", type=int, default=26,
         help="Set the fontsize of plots \ndefault: %(default)s"
     )
     parser.add_argument(
-        "-o", "--output", metavar="<path>", type=str, default=os.getcwd(), 
+        "-o", "--output", metavar="<path>", type=str, default=os.getcwd(),
         help="change the output directory \ndefault: %(default)s\ndirectory will be created if non-existent"
     )
-    
+
     # GEMMA models
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
-        "-lm", type=int, choices=[1,2,3,4], nargs="?", const=1, 
+        "-lm", type=int, choices=[1,2,3,4], nargs="?", const=1,
         help="Association Tests with a Linear Model \noptional: specify which frequentist test to use (default: %(const)s) \n 1: performs Wald test \n 2: performs likelihood ratio test \n 3: performs score test \n 4: performs all three tests"
     )
     group.add_argument(
-        "-gk", type=int, choices=[1,2], nargs="?", const=1, 
+        "-gk", type=int, choices=[1,2], nargs="?", const=1,
         help="Estimate Relatedness Matrix from genotypes \noptional: specify which relatedness matrix to estimate (default: %(const)s) \n 1: calculates the centered relatedness matrix \n 2: calculates the standardized relatedness matrix"
     )
     group.add_argument(
-        "-eigen", action="store_true", 
+        "-eigen", action="store_true",
         help="Perform Eigen-Decomposition of the Relatedness Matrix "
     )
     group.add_argument(
-        "-lmm", type=int, choices=[1,2,3,4], nargs="?", const=1, 
+        "-lmm", type=int, choices=[1,2,3,4], nargs="?", const=1,
         help="Association Tests with Univariate Linear Mixed Models \noptional: specify which frequentist test to use (default: %(const)s) \n 1: performs Wald test \n 2: performs likelihood ratio test \n 3: performs score test \n 4: performs all three tests \nTo perform Association Tests with Multivariate Linear Mixed Models, set '-multi' option"
     )
     group.add_argument(
-        "-bslmm", type=int, choices=[1,2,3], nargs="?", const=1, 
+        "-bslmm", type=int, choices=[1,2,3], nargs="?", const=1,
         help="Fit a Bayesian Sparse Linear Mixed Model \noptional: specify which model to fit (default: %(const)s) \n 1: fits a standard linear BSLMM \n 2: fits a ridge regression/GBLUP \n 3: fits a probit BSLMM"
     )
-    
+
     # True / False options
     parser.add_argument(
-        "-ap", "--allphenotypes", action="store_true", 
+        "-ap", "--allphenotypes", action="store_true",
         help="all phenotypes will be used \nany phenotype selection with '-p' option will be overwritten"
     )
     parser.add_argument(
-        "-ac", "--allcovariates", action="store_true", 
+        "-ac", "--allcovariates", action="store_true",
         help="all covariates will be used \nany covariate selection with '-c' option will be overwritten"
     )
     parser.add_argument(
@@ -189,30 +212,30 @@ def getArgs(argv=None):
         help="Use dimensionality reduction of phenotype file via UMAP or PCA as covariates \nOnly works in conjunction with -U/--UMAP or -P/--PCA"
     )
     parser.add_argument(
-        "-m", "--multi", action="store_true", 
+        "-m", "--multi", action="store_true",
         help="performs multivariate linear mixed model analysis with specified phenotypes \nonly active in combination with '-lmm' option"
     )
     parser.add_argument(
-        "-nl", "--nolabel", action="store_true", 
+        "-nl", "--nolabel", action="store_true",
         help="remove the SNP labels in the manhattan plot \nreduces runtime if analysis results in many significant SNPs"
     )
     parser.add_argument(
-        "-nq", "--noqc", action="store_true", 
+        "-nq", "--noqc", action="store_true",
         help="deactivate Quality Control plots \nreduces runtime"
     )
     parser.add_argument(
-        "-np", "--noplot", action="store_true", 
+        "-np", "--noplot", action="store_true",
         help="deactivate Manhattan and QQ-plots \nreduces runtime"
     )
     parser.add_argument(
-        "-sd", "--seed", action="store_true", 
+        "-sd", "--seed", action="store_true",
         help="perform UMAP with random seed \nreduces reproducibility"
     )
     parser.add_argument(
-        "-r", "--retain", action="store_true", 
+        "-r", "--retain", action="store_true",
         help="keep all temporary intermediate files \ne.g. subsetted and filtered VCF and .csv files"
     )
-    
+
     return parser.parse_args(argv)
 
 class Parser:
@@ -220,7 +243,7 @@ class Parser:
     contains functions regarding argument parser.
     Parses arguments from command-line input.
     Class methods return variables from input arguments"""
-    
+
     def __init__(self, args):
         self.args = getArgs(args)
 
@@ -241,7 +264,7 @@ class Parser:
 
     def get_covariates(self):
         return self.args.covar
-    
+
     def set_gene_file(self):
         return self.args.genefile
 
@@ -287,12 +310,21 @@ class Parser:
     def set_sigval(self):
         return self.args.sigval
 
+    def set_correction(self):
+        return self.args.correction
+
+    def set_sex_file(self):
+        return self.args.sex_file
+
+    def set_split_par(self):
+        return self.args.split_par
+
     def set_burn(self):
         return self.args.burn
-    
+
     def set_sampling(self):
         return self.args.sampling
-    
+
     def set_snpmax(self):
         return self.args.snpmax
 

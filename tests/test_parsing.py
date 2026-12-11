@@ -1,0 +1,102 @@
+import os
+import sys
+
+import psutil
+import pytest
+
+from vcf2gwas import __version__
+from vcf2gwas.parsing import (
+    Parser,
+    delete_string,
+    get_default_memory_mb,
+    get_default_threads,
+    set_version_number,
+)
+
+
+def test_version_matches_package():
+    assert __version__ == "0.9.0"
+    assert set_version_number() == __version__
+
+
+def test_default_memory_fallback_on_psutil_error(monkeypatch):
+    def broken_vm():
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(psutil, "virtual_memory", broken_vm)
+    assert get_default_memory_mb() == 4000
+
+
+def test_default_memory_clamped_minimum(monkeypatch):
+    class TinyVM:
+        total = 500_000_000
+
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: TinyVM())
+    assert get_default_memory_mb() == 1000
+
+
+def test_default_threads_minimum(monkeypatch):
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    assert get_default_threads() == 1
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert get_default_threads() == 1
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    assert get_default_threads() == 7
+
+
+def test_correction_and_sex_flags():
+    p_default = Parser(["-v", "a.vcf.gz", "-lmm"])
+    assert p_default.set_correction() == "bonferroni"
+    assert p_default.set_sex_file() is None
+    assert p_default.set_split_par() is None
+
+    p_fdr = Parser(
+        [
+            "-v",
+            "a.vcf.gz",
+            "-lmm",
+            "-cm",
+            "fdr",
+            "--sex-file",
+            "sex.txt",
+            "--split-par",
+            "b38",
+        ]
+    )
+    assert p_fdr.set_correction() == "fdr"
+    assert p_fdr.set_sex_file() == "sex.txt"
+    assert p_fdr.set_split_par() == "b38"
+
+
+def test_invalid_correction_rejected():
+    with pytest.raises(SystemExit):
+        Parser(["-v", "a.vcf.gz", "-lmm", "-cm", "invalid"])
+
+
+def test_mutually_exclusive_models_rejected():
+    with pytest.raises(SystemExit):
+        Parser(["-v", "a.vcf.gz", "-lm", "-lmm"])
+
+
+def test_delete_string():
+    args = ["-v", "in.vcf.gz", "--timestamp", "123", "-lmm"]
+    assert delete_string(args, ["--timestamp"]) == ["-v", "in.vcf.gz", "-lmm"]
+
+
+def test_main_uses_sys_executable(monkeypatch):
+    from vcf2gwas import __main__ as main_mod
+
+    recorded = {}
+
+    class FakeProc:
+        returncode = 0
+
+    def fake_run(cmd):
+        recorded["cmd"] = cmd
+        return FakeProc()
+
+    monkeypatch.setattr(main_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["vcf2gwas", "-v", "a.vcf.gz", "-lmm"])
+    rc = main_mod.main("20260101_000000")
+    assert rc == 0
+    assert recorded["cmd"][0] == sys.executable

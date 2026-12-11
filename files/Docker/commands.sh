@@ -1,6 +1,4 @@
-#!/bin/bash --login
+#!/bin/bash
 set -e
 
-conda activate python-app
-
-exec "vcf2gwas" "$@"
+exec vcf2gwas "$@"

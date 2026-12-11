@@ -1,27 +1,21 @@
-FROM python:slim
+FROM mambaorg/micromamba:2.0
+
+USER root
 WORKDIR /vcf2gwas
-RUN apt-get update && apt-get -y upgrade \
-  && apt-get install -y --no-install-recommends \
-    git \
-    wget \
-    g++ \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-ENV PATH="/root/miniconda3/bin:${PATH}"
-ARG PATH="/root/miniconda3/bin:${PATH}"
-RUN wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-    && mkdir /root/.conda \
-    && bash Miniconda3-latest-Linux-x86_64.sh -b \
-    && rm -f Miniconda3-latest-Linux-x86_64.sh \
-    && echo "Running $(conda --version)" && \
-    conda init bash && \
-    . /root/.bashrc && \
-    conda update conda && \
-    conda create -n python-app && \
-    conda activate python-app && \
-    conda install vcf2gwas -c bioconda -c conda-forge -c fvogt257 && \
-    conda list && \
-    vcf2gwas --version
-COPY ./commands.sh /
+
+COPY vcf2gwas/environment.yml /tmp/environment.yml
+RUN micromamba install -y -n base -f /tmp/environment.yml \
+    && micromamba clean --all --yes \
+    && rm -f /tmp/environment.yml
+
+ENV PATH="/opt/conda/bin:${PATH}"
+
+COPY . /tmp/vcf2gwas-src
+RUN pip install --no-cache-dir --no-deps --no-build-isolation /tmp/vcf2gwas-src \
+    && rm -rf /tmp/vcf2gwas-src \
+    && vcf2gwas --version
+
+COPY files/Docker/commands.sh /commands.sh
 RUN chmod +x /commands.sh
+
 ENTRYPOINT ["/commands.sh"]

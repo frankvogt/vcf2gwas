@@ -356,9 +356,11 @@ By default, *vcf2gwas* will filter out SNPs with a minor allele frequency > 0.01
 vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -q 0.02
 ```
 
+If your VCF includes sex chromosomes (`chrX`/`chrY`) and `plink2` requests sex information, supply a PLINK2 sex file via `--sex-file <filename>` (and optionally `--split-par b38` for human pseudoautosomal regions), or restrict to autosomes with `-chr`.
+
 ### Change manhattan plot
 
-The manhattan plot which will be produced from the GEMMA output, features by default a significant value line. The significance level is determined by Bonferroni-correcting the standard significance level of 0.05 with the amount of SNPs used by GEMMA in the analysis. All SNPs above that line will be labeled.  
+The manhattan plot which will be produced from the GEMMA output, features by default a significant value line. By default, the significance level is determined by Bonferroni-correcting the standard significance level of 0.05 with the amount of SNPs used by GEMMA in the analysis. Alternatively, Benjamini-Hochberg FDR correction can be selected via `-cm fdr` (`--correction fdr`). All SNPs above that line will be labeled.  
 To change the threshold line manually, use the `-sv/--sigval` option.
 
 ```

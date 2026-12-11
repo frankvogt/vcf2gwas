@@ -24,7 +24,6 @@ from vcf2gwas.utils import *
 #from parsing import *
 #from utils import *
 
-import sys
 import time
 import concurrent.futures
 import multiprocessing as mp
@@ -42,6 +41,7 @@ argvals = None
 start = time.perf_counter()
 # set argument parser
 P = Parser(argvals)
+configure_plot_style(P.set_fontsize())
 out_dir = P.set_out_dir()
 out_dir2 = os.path.join(out_dir, "Output")
 timestamp2 = P.set_timestamp()
@@ -118,6 +118,9 @@ noplot = P.set_noplot()
 burn = str(P.set_burn())
 sampling = str(P.set_sampling())
 snpmax = str(P.set_snpmax())
+correction = P.set_correction()
+sex_file = P.set_sex_file()
+split_par = P.set_split_par()
 
 pheno_file2 = None
 covar_file2 = None
@@ -183,8 +186,9 @@ else:
     list3 = Processing.pheno_index(covar)
     diff1b = Processing.make_diff(list1, list3)
     diff3 = Processing.make_diff(list3, list1)
-    if set(diff1a) == set(diff1b) and len(set(diff1a)) != 0:       
+    if set(diff1a) == set(diff1b) and len(set(diff1a)) != 0:
         pheno_subset2 = Processing.rm_pheno(covar, diff3, covar_file)
+        shutil.copy(subset_temp, f'{subset}.vcf.gz')
         Log.print_log("Not all individuals in covariate and genotype file match")
     else:
         pheno_subset2 = Processing.make_uniform(list1, list3, diff1b, diff3, covar, subset, subset_temp, covar_file, "covariate", Log)
@@ -218,7 +222,7 @@ os.rename(f'{subset}.vcf.gz', f'{subset2}.vcf.gz')
 
 Log.print_log("Converting to PLINK BED..")
 timer = time.perf_counter()
-Converter.make_bed(subset2, chrom, memory, threads, list1)
+Converter.make_bed(subset2, chrom, memory, threads, list1, sex_file=sex_file, split_par=split_par)
 timer_end = time.perf_counter()
 timer_total = round(timer_end - timer, 2)
 Log.print_log(f'Successfully converted to PLINK BED (Duration: {runtime_format(timer_total)})\n')
@@ -324,9 +328,6 @@ top_ten = []
 top_sig = []
 top_all = []
 
-pd.set_option('use_inf_as_na', True)
-pd.options.mode.chained_assignment = None
-
 ############################## GEMMA ##############################
 
 prefix_list = []
@@ -373,7 +374,7 @@ else:
             file = open(os.path.join(path_temp, f'Summary_{prefix2}.txt'), 'a')
             file.write(f'Individuals cleared for analyis: {len(list1_org)-diff_num}\n')
             file.close()
-        
+
         prefix_list.append(prefix)
         prefix2_list.append(prefix2)
         i_list.append(i)
@@ -389,7 +390,7 @@ else:
     # run GEMMA in parallel
     with concurrent.futures.ProcessPoolExecutor(mp_context=mp.get_context('fork'), max_workers=threads) as executor:
         executor.map(
-            Gemma.run_gemma, prefix_list, prefix2_list, itertools.repeat(model), itertools.repeat(n), N_list, path_list, itertools.repeat(Log), itertools.repeat(filename), 
+            Gemma.run_gemma, prefix_list, prefix2_list, itertools.repeat(model), itertools.repeat(n), N_list, path_list, itertools.repeat(Log), itertools.repeat(filename),
             itertools.repeat(filename2), itertools.repeat(pca), itertools.repeat(covar_file_name), i_list, itertools.repeat(i_list2),
             itertools.repeat(burn), itertools.repeat(sampling), itertools.repeat(snpmax), itertools.repeat(pc_prefix), itertools.repeat(dir_temp)
         )
@@ -403,10 +404,10 @@ else:
 
     Log.print_log("Analyzing GEMMA results\n")
     for (top_ten, top_sig, top_all, Log, model, n, prefix2, path_temp, n_top, i, sigval, nolabel, noplot) in zip(
-        itertools.repeat(top_ten), itertools.repeat(top_sig), itertools.repeat(top_all), itertools.repeat(Log), itertools.repeat(model), itertools.repeat(n), prefix2_list, path_list, 
+        itertools.repeat(top_ten), itertools.repeat(top_sig), itertools.repeat(top_all), itertools.repeat(Log), itertools.repeat(model), itertools.repeat(n), prefix2_list, path_list,
         itertools.repeat(n_top), i_list, itertools.repeat(sigval), itertools.repeat(nolabel), itertools.repeat(noplot)
         ):
-        Post_analysis.run_postprocessing(top_ten, top_sig, top_all, Log, model, n, prefix2, path_temp, n_top, i, sigval, nolabel, noplot, dir_temp)
+        Post_analysis.run_postprocessing(top_ten, top_sig, top_all, Log, model, n, prefix2, path_temp, n_top, i, sigval, nolabel, noplot, dir_temp, correction=correction)
     Log.print_log("Analysis of GEMMA results completed successfully\n")
 
 ############################## Summary and Clean up ##############################

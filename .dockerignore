@@ -1,0 +1,12 @@
+.git
+.github
+Output
+_vcf2gwas_temp_*
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+dist
+build
+*.egg-info
+.DS_Store

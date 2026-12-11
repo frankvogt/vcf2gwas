@@ -1,8 +1,5 @@
+from vcf2gwas import __version__
+from vcf2gwas.parsing import Parser
 
-
-#from vcf2gwas.utils import *
-from vcf2gwas.parsing import *
-
-argvals = '-h'.split()
-
-Parser(argvals)
+assert __version__
+Parser(["-h"])
