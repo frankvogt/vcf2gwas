@@ -9,7 +9,7 @@ import pytest
 def test_cli_version_and_help():
     res_ver = subprocess.run([sys.executable, "-m", "vcf2gwas", "--version"], capture_output=True, text=True)
     assert res_ver.returncode == 0
-    assert "0.9.0" in res_ver.stdout
+    assert "0.10.0" in res_ver.stdout
 
     res_help = subprocess.run([sys.executable, "-m", "vcf2gwas", "--help"], capture_output=True, text=True)
     assert res_help.returncode == 0

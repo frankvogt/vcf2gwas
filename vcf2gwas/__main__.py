@@ -19,55 +19,52 @@ You should have received a copy of the GNU General Public License
 along with vcf2gwas.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+from __future__ import annotations
+
+import os
 import shutil
 import sys
-import os
-import subprocess
 import time
 
-from vcf2gwas.parsing import *
-#from parsing import *
+from vcf2gwas.config import GwasConfig
 from vcf2gwas.install import main as installer
+from vcf2gwas.parsing import Parser, set_version_number
+from vcf2gwas.pipeline import run_gwas
 
 argvals = None
 
-def main(timestamp, argvals=argvals):
 
+def main(timestamp: str, argvals: list[str] | None = argvals) -> int:
     version = set_version_number()
     print(f"\nvcf2gwas v{version} \n")
     print("Initialising..\n")
-    P = Parser(argvals)
-    args = sys.argv[1:]
-    args.insert(0, sys.executable)
-    args.insert(1, os.path.join(os.path.dirname(__file__), 'starter.py'))
 
-    try:
-        args = delete_string(args, ['--timestamp'])
-    except Exception:
-        pass
-    args.insert(2, timestamp)
-    args.insert(2, "--timestamp")
+    raw_argv = list(sys.argv[1:]) if argvals is None else list(argvals)
+    P = Parser(argvals)
 
     geno = P.set_geno()
     if geno == "test":
-        source = os.path.join(os.path.dirname(__file__), 'starter.py')
         installer()
         vcf = os.path.join("input", "example.vcf.gz")
         pheno = os.path.join("input", "example.csv")
-        args = [sys.executable, source, "--timestamp", timestamp, "-v", vcf, "-pf", pheno, "-p", "1", "-lm"]
+        test_argv = ["--timestamp", timestamp, "-v", vcf, "-pf", pheno, "-p", "1", "-lm"]
+        P = Parser(test_argv)
+        raw_argv = test_argv
 
     lm = P.set_lm()
     lmm = P.set_lmm()
     covar = P.set_covar()
-    if lm == None and lmm == None:
-        if covar != None:
-            msg = "A covariate file can only be added when using the linear model ('-lm') or the linear mixed model ('-lmm')"
-            raise SyntaxError(msg)
+    if lm is None and lmm is None and covar is not None:
+        raise SyntaxError(
+            "A covariate file can only be added when using the linear model ('-lm') or the linear mixed model ('-lmm')"
+        )
 
-    process = subprocess.run(args)
-    return process.returncode
+    config = GwasConfig.from_namespace(P.args, timestamp=timestamp, raw_argv=raw_argv)
+    run_gwas(config)
+    return 0
 
-def run_main():
+
+def run_main() -> None:
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     try:
         sys.exit(main(timestamp))
@@ -75,14 +72,8 @@ def run_main():
         print("\nvcf2gwas interrupted")
         print("Cleaning up temporary files\n")
     finally:
-        shutil.rmtree(f'_vcf2gwas_temp_{timestamp}', ignore_errors=True)
+        shutil.rmtree(f"_vcf2gwas_temp_{timestamp}", ignore_errors=True)
 
-if __name__ == '__main__':
-    timestamp = time.strftime("%Y%m%d_%H%M%S")
-    try:
-        sys.exit(main(timestamp))
-    except KeyboardInterrupt:
-        print("\nvcf2gwas interrupted")
-        print("Cleaning up temporary files\n")
-    finally:
-        shutil.rmtree(f'_vcf2gwas_temp_{timestamp}', ignore_errors=True)
+
+if __name__ == "__main__":
+    run_main()

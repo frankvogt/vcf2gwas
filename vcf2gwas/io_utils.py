@@ -1,0 +1,634 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+import pandas as pd
+
+from vcf2gwas.logging_utils import raise_error
+from vcf2gwas.subprocess_utils import _run_subprocess
+
+
+def flatten_list(nested: Iterable[Iterable[Any]]) -> list[Any]:
+    """Flatten one level of nested iterables and remove duplicates preserving order."""
+    flat = [item for sublist in nested for item in sublist]
+    return list(dict.fromkeys(flat))
+
+
+def set_pc_prefix(pheno_file: str | None, covar_file: str | None, string: str) -> str:
+    """Build filename prefix from phenotype/covariate file names."""
+    pc_prefix = string
+    if covar_file != None:
+        pc_prefix = f'{string}{covar_file.removesuffix(".csv")}'
+    if pheno_file != None:
+        pc_prefix = f'{string}{pheno_file.removesuffix(".csv")}'
+    if covar_file == None and pheno_file == None:
+        pc_prefix = string
+    return pc_prefix
+
+
+def check_files(
+    snp_file2: str,
+    gene_file: Sequence[str] | None,
+    gene_file_path: Sequence[str],
+) -> None:
+    """Verify genotype and gene comparison input files exist."""
+    if not os.path.isfile(snp_file2):
+        raise FileNotFoundError("VCF file non existent")
+    if gene_file != None:
+        for file in gene_file_path:
+            if not os.path.isfile(file):
+                raise FileNotFoundError(
+                    "Gene comparison file non existent, please check if file path was specified correctly"
+                )
+
+
+def check_files2(pheno_file: str | None, pheno_file2: str) -> None:
+    """Verify phenotype file exists."""
+    if pheno_file != None and not os.path.isfile(pheno_file2):
+        raise FileNotFoundError(
+            "Phenotype file non existent, please check if file path was specified correctly"
+        )
+
+
+def check_files3(covar_file: str | None, covar_file2: str) -> None:
+    """Verify covariate file exists."""
+    if covar_file != None and not os.path.isfile(covar_file2):
+        raise FileNotFoundError(
+            "Covariate file non existent, please check if file path was specified correctly"
+        )
+
+
+def make_dir(name: str) -> bool:
+    """Create directory `name` if missing; return True if it already existed."""
+    try:
+        os.makedirs(name)
+        return False
+    except OSError:
+        return True
+
+
+def listtostring(items: Iterable[Any] | None, string: str = " ") -> str | None:
+    """Convert an iterable to a delimited string."""
+    if items is None:
+        return None
+    try:
+        return string.join(map(str, items))
+    except Exception:
+        return None
+
+
+def concat_lists(X: Sequence[Any], Y: Sequence[Any]) -> list[int]:
+    """Return 1-based consecutive indices spanning `X` and `Y`."""
+    c = len(X) + len(Y)
+    return list(range(1, c + 1))
+
+
+def set_cols(cols: list[str], X: Sequence[int], pheno_subset: pd.DataFrame) -> list[str]:
+    """Resolve 1-based column indices to column names."""
+    if pheno_subset.empty:
+        return []
+    for i in X:
+        name = str(pheno_subset.columns[i - 1])
+        cols.append(name)
+    return cols
+
+
+def pheno_switcher(genos: Sequence[str], phenos: list[Any]) -> list[int]:
+    """Resolve phenotype/covariate names or 1-based indices to 1-based integer indices."""
+    phenos_org = phenos
+    resolved: list[Any] = phenos
+    try:
+        resolved = [int(i) for i in phenos]
+    except Exception:
+        pass
+
+    for g in genos:
+        df = pd.read_csv(g, index_col=0)
+        x = df.columns
+        try:
+            if any(int(i) > len(x) for i in resolved):
+                resolved = phenos_org
+        except Exception:
+            pass
+        x_int = list(range(1, len(x) + 1))
+        pdict = dict(zip(x, x_int))
+
+        if all(i in x for i in resolved):
+            switch = 1
+        elif any(i in x for i in resolved):
+            switch = -1
+        elif all(i in pdict.values() for i in resolved):
+            switch = 0
+        else:
+            switch = -1
+
+        if switch == -1:
+            raise ValueError("Please make sure to only select phenotypes/covariates featured in the file")
+        if switch == 1:
+            resolved = [pdict[i] for i in resolved]
+
+    return [int(i) for i in resolved]
+
+
+def pheno_switcher2(
+    genos: Sequence[str],
+    phenos: list[Any] | None,
+    phenos2: list[int],
+) -> tuple[list[str], list[str]]:
+    """Resolve phenotype/covariate selections back to column names."""
+    phenos_org = phenos
+    resolved_in: list[Any] = [] if phenos is None else phenos
+    try:
+        resolved_in = [int(i) for i in resolved_in]
+    except Exception:
+        pass
+
+    x_list: list[str] = []
+    out_names: list[str] = [str(i) for i in phenos2]
+
+    for g in genos:
+        df = pd.read_csv(g, index_col=0)
+        x = df.columns
+        x_list = [str(col) for col in x.values]
+        x_int = list(range(1, len(x) + 1))
+        try:
+            if any(int(i) > len(x) for i in resolved_in):
+                resolved_in = phenos_org or []
+        except Exception:
+            pass
+        pdict = dict(zip(x, x_int))
+        pdict2 = dict(zip(x_int, x))
+
+        if all(i in x for i in resolved_in):
+            switch = 1
+        elif any(i in x for i in resolved_in):
+            switch = -1
+        elif phenos is None:
+            switch = 1
+        elif all(i in pdict.values() for i in resolved_in):
+            switch = 0
+        else:
+            switch = -1
+
+        if switch == -1:
+            raise ValueError("Please make sure to only select phenotypes/covariates featured in the file")
+        out_names = [str(pdict2[i]) for i in phenos2]
+        x_list = out_names
+
+    return out_names, x_list
+
+
+def set_model(
+    lm: int | None,
+    gk: int | None,
+    eigen: bool,
+    lmm: int | None,
+    bslmm: int | None,
+) -> str | None:
+    models = ["-lm", "-gk", "-eigen", "-lmm", "-bslmm"]
+    selected = None
+    for idx, val in enumerate((lm, gk, eigen, lmm, bslmm)):
+        if val != None and val != False:
+            selected = models[idx]
+    return selected
+
+
+def set_n(
+    lm: int | None,
+    gk: int | None,
+    lmm: int | None,
+    bslmm: int | None,
+) -> str | None:
+    n = None
+    for val in (lm, gk, lmm, bslmm):
+        if val != None:
+            n = str(val)
+    return n
+
+
+class Processing:
+    """Functions for processing and aligning genotype, phenotype, and covariate files."""
+
+    @staticmethod
+    def load_pheno(pheno_file: str) -> pd.DataFrame:
+        """Read phenotype CSV file and remove duplicate sample rows."""
+        df = pd.read_csv(pheno_file, index_col=0)
+        return df[~df.index.duplicated(keep="first")]
+
+    @staticmethod
+    def process_snp_file(snp_file: str) -> list[str]:
+        """Read sample IDs from a VCF file via bcftools."""
+        out = subprocess.run(["bcftools", "query", "-l", snp_file], stdout=subprocess.PIPE, text=True)
+        out.check_returncode()
+        return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+
+    @staticmethod
+    def rm_geno(diff: Sequence[str], subset: str, snp_file: str) -> None:
+        """Remove excess individuals from VCF file."""
+        df2 = pd.Series(list(diff))
+        df2.to_csv(f"{subset}.txt", header=None, index=None)
+
+        if df2.empty:
+            shutil.copy(snp_file, f"{subset}.vcf.gz")
+        else:
+            remove = subprocess.run(
+                ["bcftools", "view", "-S", f"^{subset}.txt", snp_file, "-Oz", "-o", f"{subset}.vcf.gz"],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            remove.check_returncode()
+
+    @staticmethod
+    def rm_pheno(df: pd.DataFrame, diff: Sequence[str], File: str | None = None) -> pd.DataFrame:
+        """Remove excess individuals from phenotype/covariate DataFrame."""
+        return df[~df.index.isin(diff)]
+
+    @staticmethod
+    def pheno_index(file: pd.DataFrame) -> list[str]:
+        """Normalize and return DataFrame index as list of strings."""
+        file.index = file.index.astype(str).str.strip()
+        return file.index.tolist()
+
+    @staticmethod
+    def make_diff(l1: Sequence[str], l2: Sequence[str]) -> list[str]:
+        """Return elements present in `l1` and missing from `l2`."""
+        return list(set(l1) - set(l2))
+
+    @staticmethod
+    def make_uniform(
+        l1: Sequence[str],
+        l2: Sequence[str],
+        diff1: Sequence[str],
+        diff2: Sequence[str],
+        df: pd.DataFrame,
+        subset: str,
+        snp_file: str,
+        File: str,
+        string: str,
+        Log: Any,
+    ) -> pd.DataFrame:
+        """Align VCF and CSV sample sets, returning adjusted DataFrame."""
+        if len(l2) == len(l1) and set(l2) == set(l1):
+            Log.print_log(f"All {string} and genotype individuals match")
+        else:
+            Log.print_log(f"Not all individuals in {string} and genotype file match")
+        Processing.rm_geno(diff1, subset, snp_file)
+        return Processing.rm_pheno(df, diff2, File)
+
+    @staticmethod
+    def prepare_fam(subset2: str) -> pd.DataFrame:
+        """Read PLINK .fam file and drop the 6th (phenotype) column prior to editing."""
+        fam = pd.read_csv(f"{subset2}.fam", index_col=0, header=None, sep=r"\s+")
+        fam.index = fam.index.astype(str).str.strip()
+        return fam.drop(fam.columns[4], axis=1)
+
+    @staticmethod
+    def edit_fam(
+        fam: pd.DataFrame,
+        pheno_subset: pd.DataFrame,
+        subset2: str,
+        X: Sequence[int],
+        char: str,
+        string: str,
+        Log: Any,
+    ) -> list[Any]:
+        """Align phenotype/covariate data to .fam order and write updated .fam file."""
+        pheno_subset_new = pheno_subset.reindex(fam.index)
+        for i in X:
+            try:
+                fam[f"{i}{char}"] = pheno_subset_new.iloc[:, (i - 1)]
+            except IndexError:
+                msg = f"Selected {string}(s) not in {string} file"
+                raise_error(IndexError, msg, Log)
+        fam2 = fam.dropna(axis=1, how="all")
+        if len(fam2.columns) <= 4:
+            msg = "Please make sure that the individual names don't contain any special characters/delimiters/spaces"
+            raise_error(ValueError, msg, Log)
+        fam.to_csv(f"{subset2}.fam", sep=" ", header=False, na_rep="NA")
+        Log.print_log(f"{string}(s) added to .fam file")
+        return pheno_subset_new.columns.tolist()
+
+    @staticmethod
+    def make_covarfile(
+        fam: pd.DataFrame,
+        pheno_subset: pd.DataFrame,
+        subset2: str,
+        Y: Sequence[int],
+        Log: Any,
+    ) -> str:
+        """Create GEMMA covariate file with intercept column."""
+        pheno_subset_new = pheno_subset.reindex(fam.index)
+        new = pd.DataFrame()
+        for i in Y:
+            try:
+                new[str(i)] = pheno_subset_new.iloc[:, (i - 1)]
+            except IndexError:
+                msg = "Error: selected covariate(s) not in covariate file"
+                raise_error(IndexError, msg, Log)
+        new["newindex"] = 1
+        new = new.set_index("newindex")
+        name = f"{subset2}.covariates.txt"
+        new.to_csv(name, sep=" ", header=False, na_rep="NA")
+        return name
+
+    @staticmethod
+    def pca_analysis(subset2: str, pca: float, memory: int, threads: int, chrom: int) -> None:
+        """Perform LD pruning and PCA via plink without polluting CWD."""
+        fam = pd.read_csv(f"{subset2}.fam", index_col=0, header=None, sep=r"\s+")
+        n = fam.shape[0]
+        del fam
+
+        for i in range(5):
+            print(f"\nPruning iteration {i}..")
+            p1 = subprocess.run(
+                [
+                    "plink",
+                    "--bfile",
+                    subset2,
+                    "--mind",
+                    "1",
+                    "--indep-pairwise",
+                    "100",
+                    "10",
+                    str(pca),
+                    "--out",
+                    subset2,
+                    "--allow-no-sex",
+                    "--memory",
+                    str(memory),
+                    "--threads",
+                    str(threads),
+                    "--chr-set",
+                    str(chrom),
+                ]
+            )
+            p1.check_returncode()
+            p2 = subprocess.run(
+                [
+                    "plink",
+                    "--bfile",
+                    subset2,
+                    "--mind",
+                    "1",
+                    "--extract",
+                    f"{subset2}.prune.in",
+                    "--make-bed",
+                    "--out",
+                    subset2,
+                    "--allow-no-sex",
+                    "--memory",
+                    str(memory),
+                    "--threads",
+                    str(threads),
+                    "--chr-set",
+                    str(chrom),
+                ]
+            )
+            p2.check_returncode()
+
+        print("\nExtracting principal components..")
+        do_pca = subprocess.run(
+            [
+                "plink",
+                "--pca",
+                str(n),
+                "--bfile",
+                subset2,
+                "--mind",
+                "1",
+                "--out",
+                subset2,
+                "--allow-no-sex",
+                "--memory",
+                str(memory),
+                "--threads",
+                str(threads),
+                "--chr-set",
+                str(chrom),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        do_pca.check_returncode()
+
+        df = pd.read_csv(f"{subset2}.eigenvec", header=None, sep=r"\s+")
+        df = df.drop([0, 1], axis=1)
+        df.to_csv(f"{subset2}.eigenvec", index=False, header=False, sep=" ")
+
+        subset_dir = os.path.dirname(subset2) or "."
+        subset_base = os.path.basename(subset2)
+        for fname in os.listdir(subset_dir):
+            if fname.startswith(subset_base) and (fname.endswith("~") or fname.endswith((".prune.in", ".prune.out"))):
+                try:
+                    os.remove(os.path.join(subset_dir, fname))
+                except OSError:
+                    pass
+
+    @staticmethod
+    def pca_analysis2(
+        snp_file: str,
+        n: int,
+        memory: int,
+        threads: int,
+        chrom: int,
+        list1: Sequence[str],
+        dir_temp: str,
+    ) -> list[str]:
+        """Extract genotype principal components via plink."""
+        name = os.path.join(dir_temp, "vcf2gwas_geno_pca")
+        cmd = [
+            "plink",
+            "--pca",
+            str(n),
+            "--vcf",
+            snp_file,
+            "--mind",
+            "1",
+            "--out",
+            name,
+            "--set-missing-var-ids",
+            "@:#",
+            "--allow-extra-chr",
+            "0",
+        ]
+        if any("_" in item for item in list1):
+            cmd.append("--double-id")
+        cmd.extend(["--memory", str(memory), "--threads", str(threads)])
+        if chrom > 24:
+            cmd.extend(["--chr-set", str(chrom)])
+
+        do_pca = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        do_pca.check_returncode()
+
+        df = pd.read_csv(f"{name}.eigenvec", header=None, sep=r"\s+")
+        while len(df.columns) > n + 1:
+            df = df.drop(df.columns[0], axis=1)
+        cols = [""]
+        cols2 = []
+        for i in range(n):
+            cols.append(f"PC{i + 1}")
+            cols2.append(f"PC{i + 1}")
+        df.columns = pd.Index(cols)
+        for file in os.listdir(dir_temp):
+            if file.startswith("vcf2gwas_geno_pca"):
+                os.remove(os.path.join(dir_temp, file))
+        df.to_csv(f"{name}.csv", index=False)
+        return cols2
+
+
+class Converter:
+    """Functions for compressing, indexing, filtering, and converting genotype files."""
+
+    @staticmethod
+    def compress_snp_file(snp_file: str) -> str:
+        """Compress VCF file with bgzip via bcftools."""
+        process = subprocess.run(["bcftools", "view", snp_file, "-Oz", "-o", f"{snp_file}.gz"])
+        process.check_returncode()
+        return f"{snp_file}.gz"
+
+    @staticmethod
+    def index_vcf(snp_file: str) -> None:
+        """Index (and sort if needed) a compressed VCF file."""
+        process = subprocess.run(["bcftools", "index", "-f", snp_file])
+        if process.returncode != 0:
+            print("VCF unsorted \nSorting..")
+            proc_sort = subprocess.run(["bcftools", "sort", snp_file, "-Oz", "-o", snp_file])
+            proc_sort.check_returncode()
+            proc_idx = subprocess.run(["bcftools", "index", "-f", snp_file])
+            proc_idx.check_returncode()
+
+    @staticmethod
+    def check_chrom_exemption(ls_set: Iterable[str]) -> int:
+        """Compute maximum numeric chromosome index or chromosome count."""
+        nr_list: list[int] = []
+        for item in ls_set:
+            digits: list[str | None] = [None] * len(item)
+            m = 0
+            for char in item:
+                if char.isdigit():
+                    current = digits[m]
+                    digits[m] = char if current is None else current + char
+                else:
+                    m += 1
+            nr_list.extend(int(part) for part in digits if part is not None)
+
+        ls_list = list(ls_set)
+        l = len(ls_list)
+        l2 = max(nr_list) if nr_list else 0
+        return l if l >= l2 else l2
+
+    @staticmethod
+    def set_chrom(snp_file: str, switch: bool = True) -> tuple[int, set[str]]:
+        """Extract chromosome set and effective chromosome count from VCF."""
+        out = subprocess.run(["bcftools", "query", "-f", "%CHROM\n", snp_file], stdout=subprocess.PIPE, text=True)
+        out.check_returncode()
+        ls_set = set(out.stdout.split())
+        length = Converter.check_chrom_exemption(ls_set)
+        if switch:
+            try:
+                print(f'Chromosomes: {listtostring(sorted(ls_set), ", ")}')
+            except Exception:
+                pass
+        return length, ls_set
+
+    @staticmethod
+    def check_chrom(snp_file: str, chr: Sequence[str] | None) -> tuple[list[str], int]:
+        """Validate requested chromosomes against VCF chromosomes."""
+        out = subprocess.run(["bcftools", "query", "-f", "%CHROM\n", snp_file], stdout=subprocess.PIPE, text=True)
+        out.check_returncode()
+        ls_set = set(out.stdout.split())
+
+        if chr != None:
+            chr_list = list(dict.fromkeys(chr))
+            chr_set = set(chr_list)
+            chr_num = len(chr_list)
+            if not chr_set.issubset(ls_set):
+                raise ValueError("Please provide the chromosomes in the same format as in the VCF file")
+        else:
+            chr_list = sorted(ls_set)
+            chr_num = len(ls_set)
+
+        return chr_list, chr_num
+
+    @staticmethod
+    def filter_snps(min_af: float, subset: str, subset2: str, chr: str | None) -> None:
+        """Filter biallelic SNPs above minimum minor allele frequency via bcftools."""
+        cmd = ["bcftools", "view"]
+        if chr is not None:
+            cmd.extend(["-r", chr])
+        cmd.extend(["-m2", "-M2", "-v", "snps", "-q", f"{min_af}:minor", subset, "-Oz", "-o", subset2])
+        _run_subprocess(cmd, "bcftools view")
+
+    @staticmethod
+    def make_bed(
+        subset2: str,
+        chrom: int,
+        memory: int,
+        threads: int,
+        list1: Sequence[str],
+        sex_file: str | None = None,
+        split_par: str | None = None,
+    ) -> None:
+        """Convert VCF file to PLINK BED files via plink2."""
+        cmd = [
+            "plink2",
+            "--vcf",
+            f"{subset2}.vcf.gz",
+            "--make-bed",
+            "--out",
+            subset2,
+            "--mind",
+            "1",
+            "--set-missing-var-ids",
+            "@:#$r,$a",
+            "--allow-extra-chr",
+            "--double-id",
+            "--memory",
+            str(memory),
+            "--threads",
+            str(threads),
+        ]
+        if chrom > 24:
+            cmd.extend(["--chr-set", str(min(chrom, 95))])
+        if sex_file:
+            cmd.extend(["--update-sex", sex_file])
+        if split_par:
+            cmd.extend(["--split-par", split_par])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()
+            stdout = (proc.stdout or "").strip()
+            detail = stderr or stdout or f"exit code {proc.returncode}"
+            hint = ""
+            if "no sex information" in detail.lower() or "--update-sex" in detail.lower():
+                hint = (
+                    "\nHint: Your VCF contains sex chromosomes (e.g., chrX/chrY). "
+                    "Supply sample sex via '--sex-file <file>' (and optionally '--split-par b38' for human data), "
+                    "or restrict to autosomes with '-chr'."
+                )
+            print(f"plink2 failed (exit code {proc.returncode}): {detail}{hint}", file=sys.stderr)
+            proc.check_returncode()
+
+    @staticmethod
+    def remove_files(subset: str, File: str | None, subset2: str, snp_file: str) -> None:
+        """Remove temporary intermediate genotype/subset files."""
+        for target in (f"sub_{File}", f"{subset}.txt", f"{subset}.vcf.gz", f"{subset2}.vcf.gz"):
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+
+    @staticmethod
+    def remove_covar(covar: str | None) -> None:
+        """Remove temporary covariates file."""
+        if covar != None:
+            try:
+                os.remove(f"sub_{covar}")
+            except OSError:
+                pass

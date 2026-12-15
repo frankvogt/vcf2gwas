@@ -15,7 +15,7 @@ from vcf2gwas.parsing import (
 
 
 def test_version_matches_package():
-    assert __version__ == "0.9.0"
+    assert __version__ == "0.10.0"
     assert set_version_number() == __version__
 
 
@@ -83,20 +83,33 @@ def test_delete_string():
     assert delete_string(args, ["--timestamp"]) == ["-v", "in.vcf.gz", "-lmm"]
 
 
-def test_main_uses_sys_executable(monkeypatch):
+def test_main_invokes_run_gwas_in_process(monkeypatch, tmp_path):
     from vcf2gwas import __main__ as main_mod
+    from vcf2gwas.config import GwasResult
 
-    recorded = {}
+    captured = {}
 
-    class FakeProc:
-        returncode = 0
+    def fake_run_gwas(config):
+        captured["config"] = config
+        return GwasResult(output_dir=str(tmp_path / "Output"), model_dir=str(tmp_path / "Output" / "Linear_Mixed_Model"))
 
-    def fake_run(cmd):
-        recorded["cmd"] = cmd
-        return FakeProc()
-
-    monkeypatch.setattr(main_mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["vcf2gwas", "-v", "a.vcf.gz", "-lmm"])
+    monkeypatch.setattr(main_mod, "run_gwas", fake_run_gwas)
+    monkeypatch.setattr(sys, "argv", ["vcf2gwas", "-v", "a.vcf.gz", "-lmm", "-o", str(tmp_path)])
     rc = main_mod.main("20260101_000000")
     assert rc == 0
-    assert recorded["cmd"][0] == sys.executable
+    assert captured["config"].vcf == "a.vcf.gz"
+    assert captured["config"].lmm == 1
+    assert captured["config"].timestamp == "20260101_000000"
+
+    # Also verify -v test branch builds example GwasConfig in-process
+    called_install = {"ok": False}
+
+    def fake_install():
+        called_install["ok"] = True
+
+    monkeypatch.setattr(main_mod, "installer", fake_install)
+    rc_test = main_mod.main("20260101_000001", ["-v", "test"])
+    assert rc_test == 0
+    assert called_install["ok"] is True
+    assert captured["config"].lm == 1
+    assert captured["config"].vcf.endswith("example.vcf.gz")

@@ -1,7 +1,7 @@
 # vcf2gwas
+[![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/version.svg)](https://anaconda.org/fvogt257/vcf2gwas)
 [![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/latest_release_date.svg)](https://anaconda.org/fvogt257/vcf2gwas)
 [![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/license.svg)](https://anaconda.org/fvogt257/vcf2gwas)
-[![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/installer/conda.svg)](https://conda.anaconda.org/fvogt257)
 [![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/platforms.svg)](https://anaconda.org/fvogt257/vcf2gwas)
 ## Contents
 
@@ -10,10 +10,12 @@
 * [Getting Started](#getting-started)
     * [Prerequisites](#prerequisites)
     * [Installation via conda](#installation-via-conda)
+    * [Installation via pip (PyPI)](#installation-via-pip-pypi)
     * [Installation via docker](#installation-via-docker)
 * [Usage](#usage)
     * [Input Files](#input-files)
     * [Running *vcf2gwas*](#running-vcf2gwas)
+    * [Python API](#python-api)
     * [Available Options](#available-options)
     * [Output](#output)
 * [Contributing](#contributing)
@@ -105,6 +107,16 @@ Once the analysis is completed, the environment can be deactivated:
 conda deactivate
 ```
 
+### Installation via pip (PyPI)
+
+*vcf2gwas* is also available on [PyPI](https://pypi.org/project/vcf2gwas/) (Python 3.10–3.13):
+
+```
+pip install vcf2gwas
+```
+
+**Note**: Installing via `pip` installs the Python package and dependencies only — `bcftools`, `plink`, `plink2`, and `gemma` must be installed separately and available on your `PATH` (for example via conda/micromamba using `vcf2gwas/environment.yml`).
+
 ### Installation via docker
 
 Multi-architecture Docker images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry (and legacy images on [Docker Hub](https://hub.docker.com/r/fvogt257/vcf2gwas)):
@@ -180,10 +192,30 @@ Once the virtual environment is activated, *vcf2gwas* can be run on the command-
 vcf2gwas -v example.vcf.gz -pf example.csv -ap -lmm
 ```
 
-**Note**: When running *vcf2gwas* via [docker](https://www.docker.com/), replace in every command `vcf2gwas` with `docker run -v /path/to/current-working-directory/:/vcf2gwas/ fvogt257/vcf2gwas`:
+**Note**: When running *vcf2gwas* via [docker](https://www.docker.com/), replace in every command `vcf2gwas` with `docker run -v /path/to/current-working-directory/:/vcf2gwas/ ghcr.io/frankvogt/vcf2gwas:latest`:
 
 ```
-docker run -v /path/to/current-working-directory/:/vcf2gwas/ fvogt257/vcf2gwas -v example.vcf.gz -pf example.csv -ap -lmm
+docker run -v /path/to/current-working-directory/:/vcf2gwas/ ghcr.io/frankvogt/vcf2gwas:latest -v example.vcf.gz -pf example.csv -ap -lmm
+```
+
+### Python API
+
+As of `v0.10.0`, *vcf2gwas* can also be called programmatically in Python via `GwasConfig`, `GwasResult`, and `run_gwas`:
+
+```python
+from vcf2gwas import GwasConfig, run_gwas
+
+result = run_gwas(
+    GwasConfig(
+        vcf="example.vcf.gz",
+        pfile=["example.csv"],
+        pheno=["1"],
+        lmm=1,
+        correction="fdr",
+        output=".",
+    )
+)
+print(result.snp_total, result.snp_sig, result.summary_dir, result.log_file)
 ```
 
 The available options will be elucidated in the next section.  
