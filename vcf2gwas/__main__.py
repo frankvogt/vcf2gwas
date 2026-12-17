@@ -54,9 +54,10 @@ def main(timestamp: str, argvals: list[str] | None = argvals) -> int:
     lm = P.set_lm()
     lmm = P.set_lmm()
     covar = P.set_covar()
-    if lm is None and lmm is None and covar is not None:
+    engine = P.set_engine()
+    if engine == "gemma" and lm is None and lmm is None and covar is not None:
         raise SyntaxError(
-            "A covariate file can only be added when using the linear model ('-lm') or the linear mixed model ('-lmm')"
+            "A covariate file can only be added with GEMMA when using the linear model ('-lm') or the linear mixed model ('-lmm')"
         )
 
     config = GwasConfig.from_namespace(P.args, timestamp=timestamp, raw_argv=raw_argv)

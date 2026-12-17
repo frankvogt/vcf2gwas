@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Sequence
 from typing import Any
 
@@ -8,7 +9,9 @@ import pandas as pd
 
 from vcf2gwas.io_utils import make_dir
 from vcf2gwas.plotting import (
+    benjamini_hochberg,
     bslmm_diagnostics,
+    compute_lambda_gc,
     format_data as _format_data,
     manh_plot as _manh_plot,
     ppoints as _ppoints,
@@ -79,6 +82,8 @@ class Post_analysis:
         colors: list[str] | None = None,
         refSNP: str | bool = False,
         correction: str = "bonferroni",
+        suggestive: float | None = None,
+        plot_format: str = "png",
     ) -> int:
         return _manh_plot(
             df,
@@ -93,6 +98,8 @@ class Post_analysis:
             colors=colors,
             refSNP=refSNP,
             correction=correction,
+            suggestive=suggestive,
+            plot_format=plot_format,
         )
 
     @staticmethod
@@ -100,8 +107,16 @@ class Post_analysis:
         return _ppoints(n)
 
     @staticmethod
-    def qq_plot(df: pd.DataFrame, pcol: str, prefix: str, path: str, Log: Any) -> None:
-        _qq_plot(df, pcol, prefix, path, Log)
+    def qq_plot(
+        df: pd.DataFrame,
+        pcol: str,
+        prefix: str,
+        path: str,
+        Log: Any,
+        plot_format: str = "png",
+        dir_temp: str | None = None,
+    ) -> float | None:
+        return _qq_plot(df, pcol, prefix, path, Log, plot_format=plot_format, dir_temp=dir_temp)
 
     @staticmethod
     def make_top_list(
@@ -130,9 +145,14 @@ class Post_analysis:
                 if a == x:
                     l_sig.append(col)
             if a == x:
+                if "p_adj" in new_df.columns:
+                    l_sig.append(new_df["p_adj"].astype(str).tolist())
+                    sig_cols = ["chr", "SNP_ID", "SNP_pos", "p_value", "p_adj", "phenotype"]
+                else:
+                    sig_cols = ["chr", "SNP_ID", "SNP_pos", "p_value", "phenotype"]
                 l_sig.append([str(pheno)] * len(col))
                 sig_df = pd.DataFrame(l_sig).T
-                sig_df.columns = pd.Index(["chr", "SNP_ID", "SNP_pos", "p_value", "phenotype"])
+                sig_df.columns = pd.Index(sig_cols)
                 filename = os.path.join(path, f"sig_SNPs_{prefix}.csv")
                 sig_df.to_csv(filename, index=False)
                 written_summary = filename
@@ -159,6 +179,89 @@ class Post_analysis:
             df.to_csv(os.path.join(path, f"{s}{pc_prefix}_{snp_prefix}.csv"), sep=",")
 
     @staticmethod
+    def run_clumping(
+        bfile_prefix: str,
+        assoc_path: str,
+        pcol: str,
+        out_dir: str,
+        prefix: str,
+        memory: int,
+        threads: int,
+        chrom: int,
+        clump_p1: float,
+        clump_r2: float,
+        clump_kb: int,
+        Log: Any,
+    ) -> str | None:
+        """Run plink --clump LD clumping on association output and save CSV summary."""
+        if not os.path.isfile(assoc_path):
+            return None
+        assoc_df = pd.read_csv(assoc_path, sep="\t")
+        if "rs" not in assoc_df.columns or pcol not in assoc_df.columns:
+            return None
+
+        clump_dir = os.path.join(out_dir, "clumping")
+        make_dir(clump_dir)
+        tmp_tsv = os.path.join(clump_dir, f"{prefix}_{pcol}_clump_input.tsv")
+        out_prefix = os.path.join(clump_dir, f"{prefix}_{pcol}")
+
+        valid_df = assoc_df[["rs", pcol]].dropna().copy()
+        valid_df.columns = pd.Index(["SNP", "P"])
+        valid_df.to_csv(tmp_tsv, sep="\t", index=False)
+
+        cmd = [
+            "plink",
+            "--bfile",
+            bfile_prefix,
+            "--clump",
+            tmp_tsv,
+            "--clump-snp-field",
+            "SNP",
+            "--clump-field",
+            "P",
+            "--clump-p1",
+            str(clump_p1),
+            "--clump-r2",
+            str(clump_r2),
+            "--clump-kb",
+            str(clump_kb),
+            "--out",
+            out_prefix,
+            "--allow-no-sex",
+            "--allow-extra-chr",
+            "--memory",
+            str(memory),
+            "--threads",
+            str(threads),
+        ]
+        if chrom > 24:
+            cmd.extend(["--chr-set", str(min(chrom, 95))])
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc.check_returncode()
+        except Exception as err:
+            Log.print_log(f"Warning: LD clumping skipped/failed ({err})")
+            return None
+        finally:
+            if os.path.exists(tmp_tsv):
+                try:
+                    os.remove(tmp_tsv)
+                except OSError:
+                    pass
+
+        clumped_raw = f"{out_prefix}.clumped"
+        if not os.path.isfile(clumped_raw):
+            Log.print_log(f"No SNPs passed LD clumping threshold p1={clump_p1}")
+            return None
+
+        clumped_df = pd.read_csv(clumped_raw, sep=r"\s+")
+        csv_out = f"{out_prefix}_clumped.csv"
+        clumped_df.to_csv(csv_out, index=False)
+        Log.print_log(f'LD clumping identified {len(clumped_df)} lead SNP(s), saved to "{csv_out}"')
+        return csv_out
+
+    @staticmethod
     def run_postprocessing(
         top_ten: list[list[str]],
         top_sig: list[list[str]],
@@ -175,9 +278,20 @@ class Post_analysis:
         noplot: bool,
         dir_temp: str | None,
         correction: str = "bonferroni",
-    ) -> None:
-        """Run post-processing and plotting for a completed GEMMA analysis."""
+        suggestive: float | None = None,
+        plot_format: str = "png",
+        clump: bool = False,
+        clump_p1: float = 1e-4,
+        clump_r2: float = 0.5,
+        clump_kb: int = 250,
+        bfile_prefix: str | None = None,
+        memory: int = 2000,
+        threads: int = 1,
+        chrom: int = 1,
+    ) -> dict[str, Any]:
+        """Run post-processing and plotting for a completed GWAS analysis."""
         Log.print_log(f"Starting post-processing of {i}..")
+        meta: dict[str, Any] = {"lambda_gc": None, "clump_file": None, "plot_files": []}
         if model in ("-lm", "-lmm") and n is not None:
             pcols = Lin_models.set_pcol(n)
             Log.print_log("Summarizing p-values..")
@@ -194,10 +308,11 @@ class Post_analysis:
                 with open(os.path.join(path, f"Summary_{prefix2}.txt"), "a") as file:
                     file.write(f"Total SNPs analyzed by GEMMA: {x}\n")
 
-                df2 = Lin_models.get_p_values(df, p, prefix2, path)
+                df2 = Lin_models.get_p_values(df, p, prefix2, path, correction=correction)
                 Log.print_log(f'Variants with the best {p} score saved in {os.path.join(path, "best_p-values")}')
 
                 sig_count = 0
+                lam: float | None = None
                 if not noplot:
                     df3 = Lin_models.format_data(prefix2, "assoc", p, path)
                     sig_count = Lin_models.manh_plot(
@@ -212,8 +327,50 @@ class Post_analysis:
                         nolabel,
                         refSNP="rs",
                         correction=correction,
+                        suggestive=suggestive,
+                        plot_format=plot_format,
                     )
-                    Lin_models.qq_plot(df, p, prefix2, path, Log)
+                    lam = Lin_models.qq_plot(df, p, prefix2, path, Log, plot_format=plot_format, dir_temp=dir_temp)
+                    manh_file = os.path.join(path, "manhattan", f"{p}_manh_{prefix2}.{plot_format}")
+                    qq_file = os.path.join(path, "QQ", f"{p}_qq_{prefix2}.{plot_format}")
+                    for pf in (manh_file, qq_file):
+                        if os.path.isfile(pf):
+                            meta["plot_files"].append(pf)
+                else:
+                    lam = compute_lambda_gc(pd.to_numeric(df[p], errors="coerce"))
+                    if lam is not None:
+                        Log.print_log(f"Genomic inflation factor (lambda_GC): {lam:.4f}")
+                        with open(os.path.join(path, f"Summary_{prefix2}.txt"), "a") as file:
+                            file.write(f"Genomic inflation factor (lambda_GC): {lam:.4f}\n")
+
+                if lam is not None:
+                    meta["lambda_gc"] = lam
+                    if dir_temp is not None and p == pcols[-1]:
+                        with open(os.path.join(dir_temp, "vcf2gwas_lambda_gc.txt"), "a") as file:
+                            file.write(f"{i}\t{lam:.6f}\n")
+
+                if clump and bfile_prefix is not None:
+                    assoc_file = os.path.join(path, f"{prefix2}.assoc.txt")
+                    clump_csv = Post_analysis.run_clumping(
+                        bfile_prefix,
+                        assoc_file,
+                        p,
+                        path,
+                        prefix2,
+                        memory,
+                        threads,
+                        chrom,
+                        clump_p1,
+                        clump_r2,
+                        clump_kb,
+                        Log,
+                    )
+                    if clump_csv is not None:
+                        meta["clump_file"] = clump_csv
+                        if dir_temp is not None:
+                            with open(os.path.join(dir_temp, "vcf2gwas_clump_paths.txt"), "a") as file:
+                                file.write(f"{clump_csv}\n")
+
                 p_col = p
 
             Lin_models.make_top_list(df2, top_ten, top_sig, top_all, n_top, sig_count, p_col, i, path, prefix2, dir_temp)
@@ -227,7 +384,7 @@ class Post_analysis:
             Log.print_log(
                 f'Mean, median, and 95% ETPI of hyperparameters saved as "hyperparameters.csv" in {os.path.join(path, "hyperparameters")}'
             )
-            Bslmm.diagnostics(df, a, prefix2, path, Log)
+            Bslmm.diagnostics(df, a, prefix2, path, Log, plot_format=plot_format)
 
             Log.print_log("Summarizing parameters..")
             df2 = Bslmm.load_df(prefix2, "param", path)
@@ -248,15 +405,24 @@ class Post_analysis:
             sig_count = 0
             if not noplot:
                 df4 = Bslmm.format_data(prefix2, "param", "gamma", path)
-                n1 = Bslmm.manh_plot(df4, dir_temp, Log, prefix2, "gamma", path, sigval, x, nolabel, refSNP="rs")
+                n1 = Bslmm.manh_plot(
+                    df4, dir_temp, Log, prefix2, "gamma", path, sigval, x, nolabel, refSNP="rs", plot_format=plot_format
+                )
                 df5 = Bslmm.format_data(prefix2, "param", "eff", path)
-                n2 = Bslmm.manh_plot(df5, dir_temp, Log, prefix2, "eff", path, sigval, x, nolabel, refSNP="rs")
+                n2 = Bslmm.manh_plot(
+                    df5, dir_temp, Log, prefix2, "eff", path, sigval, x, nolabel, refSNP="rs", plot_format=plot_format
+                )
                 sig_count = max([n1, n2])
+                for pcol_bslmm in ("gamma", "eff"):
+                    pf = os.path.join(path, "manhattan", f"{pcol_bslmm}_manh_{prefix2}.{plot_format}")
+                    if os.path.isfile(pf):
+                        meta["plot_files"].append(pf)
 
             Bslmm.make_top_list(df3, top_ten, top_sig, top_all, n_top, sig_count, "gamma", i, path, prefix2, dir_temp)
         else:
             Log.print_log("No post-processing necessary!")
         Log.print_log(f"Analysis of {i} completed\n")
+        return meta
 
 
 class Lin_models(Post_analysis):
@@ -273,9 +439,18 @@ class Lin_models(Post_analysis):
         return pdict[str(n)]
 
     @staticmethod
-    def get_p_values(df: pd.DataFrame, pcol: str, prefix: str, path: str) -> pd.DataFrame:
-        df2 = df.sort_values(by=pcol, ascending=True)
-        df3 = df[df[pcol].notna()]
+    def get_p_values(
+        df: pd.DataFrame,
+        pcol: str,
+        prefix: str,
+        path: str,
+        correction: str = "bonferroni",
+    ) -> pd.DataFrame:
+        work = df.copy()
+        if correction == "fdr" and pcol not in ("gamma", "eff") and pcol in work.columns:
+            work["p_adj"] = benjamini_hochberg(pd.to_numeric(work[pcol], errors="coerce"))
+        df2 = work.sort_values(by=pcol, ascending=True)
+        df3 = work[work[pcol].notna()]
 
         top1 = df2[df2[pcol] < df2[pcol].quantile(0.01)]
         top01 = df2[df2[pcol] < df2[pcol].quantile(0.001)]
@@ -330,8 +505,8 @@ class Bslmm(Post_analysis):
         return a
 
     @staticmethod
-    def diagnostics(df: pd.DataFrame, a: Any, prefix: str, path: str, Log: Any) -> None:
-        bslmm_diagnostics(df, a, prefix, path, Log)
+    def diagnostics(df: pd.DataFrame, a: Any, prefix: str, path: str, Log: Any, plot_format: str = "png") -> None:
+        bslmm_diagnostics(df, a, prefix, path, Log, plot_format=plot_format)
 
     @staticmethod
     def get_eff(df: pd.DataFrame, prefix: str, path: str) -> pd.DataFrame:

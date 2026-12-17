@@ -53,6 +53,20 @@ class GwasConfig:
     noplot: bool = False
     seed: bool = False
     retain: bool = False
+    geno_pca: int | None = None
+    geno: float | None = None
+    mind: float | None = None
+    hwe: float | None = None
+    suggestive: float | None = None
+    clump: bool = False
+    clump_p1: float = 1e-4
+    clump_r2: float = 0.5
+    clump_kb: int = 250
+    engine: str = "gemma"
+    binary: bool = False
+    plot_format: str = "png"
+    html_report: bool = False
+    resume: bool = False
     timestamp: str | None = None
     command_str: str = ""
 
@@ -111,6 +125,20 @@ class GwasConfig:
             noplot=args.noplot,
             seed=args.seed,
             retain=args.retain,
+            geno_pca=args.geno_pca,
+            geno=args.geno,
+            mind=args.mind,
+            hwe=args.hwe,
+            suggestive=args.suggestive,
+            clump=args.clump,
+            clump_p1=args.clump_p1,
+            clump_r2=args.clump_r2,
+            clump_kb=args.clump_kb,
+            engine=args.engine,
+            binary=args.binary,
+            plot_format=args.plot_format,
+            html_report=args.html_report,
+            resume=args.resume,
             timestamp=ts,
             command_str=cmd_str,
         )
@@ -130,6 +158,9 @@ class WorkerResult:
     failed_phenotypes: list[str] = field(default_factory=list)
     pheno_file: str | None = None
     error: str | None = None
+    lambda_gc: dict[str, float] = field(default_factory=dict)
+    clump_paths: list[str] = field(default_factory=list)
+    plot_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -145,3 +176,7 @@ class GwasResult:
     failed_phenotypes: list[str] = field(default_factory=list)
     worker_results: list[WorkerResult] = field(default_factory=list)
     runtime_seconds: float = 0.0
+    engine: str = "gemma"
+    lambda_gc: dict[str, float] = field(default_factory=dict)
+    clump_files: list[str] = field(default_factory=list)
+    html_report: str | None = None

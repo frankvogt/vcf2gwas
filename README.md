@@ -28,20 +28,20 @@
 
 Performing a genome-wide association study (GWAS) on a dataset can be a laborious task, especially when analysing multiple phenotypes. VCF and input files have to be processed and prepared in the right way depending on the way the analysis is performed and afterwards various operations need to be carried out.
 
-*vcf2gwas* is a Python-built API for GEMMA, PLINK and bcftools performing GWAS directly from a VCF file as well as multiple post-analysis operations.  
+*vcf2gwas* is a Python API and CLI wrapping GEMMA, PLINK/PLINK2, bcftools, and optionally REGENIE to perform GWAS directly from a VCF file with comprehensive post-analysis operations.  
 Some of the benefits of this pipeline include:
 
 * VCF file does not need to be converted or edited by the user
-* Input files will be adjusted, filtered and formatted for GEMMA
-* GEMMA analysis will be carried out automatically (both GEMMA's linear (mixed) models and bayesian sparse linear mixed model available)
-* Dimensionality reduction via PCA or UMAP can be performed on phenotypes / genotypes and used for analysis.
+* Input files will be adjusted, QC-filtered (`--minaf`, `--geno`, `--mind`, `--hwe`, `--sex-file`, `--split-par`), and formatted automatically
+* Multiple GWAS backends supported: GEMMA (`-lm`, `-lmm`, `-bslmm`, `-gk`, `-eigen`), PLINK2 (`--engine plink2` linear and `--binary` logistic/Firth GLM), and optional REGENIE (`--engine regenie` quantitative and binary whole-genome regression)
+* Dimensionality reduction via PCA or UMAP on phenotypes, plus genotype PCs (`--geno-pca`) that can be combined with external covariate CSV files
 * Once the analysis has been executed, the results will be analyzed:
-    * Manhattan plots, Q-Q plots and diagnostic plots (dependent on GEMMA's model)
-    * Summaries of the SNPs 
-    * Comparison to genes
-* *vcf2gwas* is able to analyze several input files with different sets of individuals and multiple phenotypes in a efficient manner due to parallelization, saving the user a lot of time compared to standard GWAS procedure
-* Results are reproducible on any compatible machine
-* Figures are publication-ready <br/>
+    * Manhattan plots (with Bonferroni/FDR correction and optional `--suggestive` line), Q-Q plots annotated with genomic inflation factor ($\lambda_{\text{GC}}$), and BSLMM diagnostic plots in `png`, `pdf`, or `svg`
+    * Summaries of top/significant SNPs (with BH FDR `p_adj`), optional LD clumping (`--clump`), and self-contained interactive HTML reports (`--html-report`)
+    * Fast vectorized gene annotation reporting overlapping (`Distance = 0`), upstream, and downstream genes from GFF3, GTF, CSV, or `.gz` files
+* Stage checkpointing (`--resume`) caches expensive VCF filtering, genotype PCA, PLINK BED, and kinship steps across re-runs
+* *vcf2gwas* analyzes multiple input files and phenotypes in parallel, saving significant time compared to manual GWAS workflows
+* Results are reproducible on any compatible machine and figures are publication-ready <br/>
 * Example plots are: <br/>
 <img src="https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_manh.png" alt="Manhattan-plot" width="50%"/><img src="https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_qq.png" alt="QQ-plot" width="50%"/>  
 
@@ -164,12 +164,12 @@ Example files to run GEMMA can be found in the input folder (VCF file + correspo
 |6901|0|
 
 #### Covariate file:
-**Note**: A covariate file can only be used to provide covariates for the GEMMA analysis when running the linear model or the linear mixed model.  
+**Note**: For GEMMA, covariates are supported with the linear model (`-lm`) and linear mixed model (`-lmm`). Covariates are also supported with `--engine plink2` and `--engine regenie`, and can be combined with genotype principal components using `--geno-pca <int>`.  
 The covariate file has to be formatted in the same way as the phenotype file, with individual IDs in the first column and the covariates in the remaining columns with their respective names as column names.
 
 #### Gene file:
 *vcf2gwas* has GFF files for the most common species built-in. To compare the results, use the species abbreviation with the `-gf` / `--genefile` option (see [File affiliated options](#file-affiliated-options)). For more information about the available species, their abbreviations and the reference file used, please refer to the [manual](https://github.com/frankvogt/vcf2gwas/blob/main/MANUAL.md).  
-To compare the results of the GWAS analysis with specific genes, a gene file can be provided as input. The gene file has to be either a GFF3 formatted `.gff` file or a comma separated `.csv` file.  
+To compare the results of the GWAS analysis with specific genes, a gene file can be provided as input in GFF3 (`.gff`, `.gff3`), GTF (`.gtf`), or comma-separated `.csv` format (optionally gzip-compressed `.gz`). Each SNP is annotated with any directly overlapping gene (`Distance = 0`) as well as the nearest upstream and downstream genes within `-gt` / `--genethresh`.  
 If in the `.csv` format, the file needs at least three columns containing information about chromosome, gene start position and gene stop position. These columns have to be named 'chr', 'start' and 'stop'.  
 Furthermore it is necessary that the chromosome information is in the same format as the chromosome information in the VCF file, otherwise *vcf2gwas* won't recognize the information correctly.  
 Optional columns providing additional information have to be called 'ID', 'name' and 'comment'. Below is an excerpt of an exemplary gene file in the `.csv` format:
@@ -200,7 +200,7 @@ docker run -v /path/to/current-working-directory/:/vcf2gwas/ ghcr.io/frankvogt/v
 
 ### Python API
 
-As of `v0.10.0`, *vcf2gwas* can also be called programmatically in Python via `GwasConfig`, `GwasResult`, and `run_gwas`:
+As of `v0.10.0` (expanded in `v0.11.0`), *vcf2gwas* can also be called programmatically in Python via `GwasConfig`, `GwasResult`, and `run_gwas`:
 
 ```python
 from vcf2gwas import GwasConfig, run_gwas
@@ -211,15 +211,19 @@ result = run_gwas(
         pfile=["example.csv"],
         pheno=["1"],
         lmm=1,
+        geno_pca=2,
         correction="fdr",
+        suggestive=1e-5,
+        html_report=True,
         output=".",
     )
 )
-print(result.snp_total, result.snp_sig, result.summary_dir, result.log_file)
+print(result.snp_total, result.snp_sig, result.lambda_gc, result.html_report)
 ```
 
 The available options will be elucidated in the next section.  
-In the [manual](https://github.com/frankvogt/vcf2gwas/blob/main/MANUAL.md), detailed instructions on how to run *vcf2gwas* and its available options can be viewed.
+In the [manual](https://github.com/frankvogt/vcf2gwas/blob/main/MANUAL.md), detailed instructions on how to run *vcf2gwas* and its available options can be viewed.  
+For a collection of ready-to-run test commands covering GEMMA, PLINK2, REGENIE, QC filters, combined covariates + genotype PCs, GTF gene annotation, LD clumping, HTML reports, checkpointing (`--resume`), and the Python API using the bundled example files in [vcf2gwas/input](https://github.com/frankvogt/vcf2gwas/tree/main/vcf2gwas/input), see [tests/CLI_TEST_COMMANDS.md](https://github.com/frankvogt/vcf2gwas/blob/main/tests/CLI_TEST_COMMANDS.md).
 
 ### Available Options:
 #### File affiliated options: 
@@ -299,7 +303,7 @@ optional: specify which frequentist test to use (default: 1)
 2: performs likelihood ratio test  
 3: performs score test  
 4: performs all three tests  
-To perform Association Tests with Multivariate Linear Mixed Models, set '-multi' option
+To perform Association Tests with Multivariate Linear Mixed Models, set `-m` / `--multi` option
 
 * `-bslmm` {1,2,3}  
 Fit a Bayesian Sparse Linear Mixed Model  
@@ -378,13 +382,46 @@ Default: Bonferroni corrected with total amount of SNPs used for analysis.
 set <int> to '0' to disable line
 
 * `-cm` / `--correction` <method>  
-multiple testing correction method to use for the significance threshold (`bonferroni` (default) or `fdr` for Benjamini-Hochberg FDR).
+multiple testing correction method to use for the significance threshold (`bonferroni` (default) or `fdr` for Benjamini-Hochberg FDR, which also appends `p_adj` to `best_p-values/*.csv` and `sig_SNPs_*.csv`).
+
+* `--suggestive` <float>  
+draw a dashed suggestive threshold line on Manhattan plots (accepts either a p-value `< 1`, e.g., `1e-5`, or a $-\log_{10}(p)$ value `>= 1`, e.g., `5.0`).
+
+* `--geno-pca` <int>  
+extract `<int>` genotype principal components from the filtered VCF as covariates; can be used standalone or combined with an external covariate CSV via `-cf <file.csv>`.
+
+* `--geno` <float>  
+maximum per-variant missingness rate in `[0.0, 1.0]` passed to `plink2 --geno`.
+
+* `--mind` <float>  
+maximum per-sample missingness rate in `[0.0, 1.0]` passed to `plink2 --mind`.
+
+* `--hwe` <float>  
+Hardy-Weinberg equilibrium exact test p-value threshold in `(0.0, 1.0]` passed to `plink2 --hwe`.
 
 * `--sex-file` <filename>  
 optional PLINK2 `--update-sex` file for datasets containing sex chromosomes (`chrX`/`chrY`).
 
 * `--split-par` <build>  
 optional PLINK2 `--split-par` build code (e.g., `b37`, `b38`, `hg19`, `hg38`) for human `chrX` pseudoautosomal regions.
+
+* `--engine` {gemma,plink2,regenie}  
+GWAS association backend: `gemma` (default), `plink2` (`plink2 --glm` linear and logistic/Firth regression), or `regenie` (two-step whole-genome regression; requires `regenie` installed on `PATH`).
+
+* `--binary`  
+treat phenotype as a binary case-control trait (enables logistic/Firth regression in `plink2` and `--bt --firth --approx` in `regenie`; `0`/`1` traits are also auto-detected).
+
+* `--clump` / `--clump-p1` <float> / `--clump-r2` <float> / `--clump-kb` <int>  
+run optional `plink --clump` LD clumping on association outputs to identify independent lead SNPs (defaults: `p1=1e-4`, `r2=0.5`, `kb=250`).
+
+* `--plot-format` {png,pdf,svg}  
+output image format for Manhattan, QQ, QC, BSLMM, and summary plots (default: `png`).
+
+* `--html-report`  
+generate a self-contained, offline interactive HTML summary report (`report_*.html`) with KPI cards, $\lambda_{\text{GC}}$ badges, embedded plots, searchable/sortable SNP table, and CSV download.
+
+* `--resume`  
+cache and reuse completed VCF filtering, genotype PCA, PLINK BED, and kinship matrix stages under `Output/.vcf2gwas_cache/`.
 
 * `-nl` / `--nolabel`  
 remove the SNP labels in the manhattan plot  
@@ -421,33 +458,37 @@ The exemplary directory and file structure of the output folder after running a 
 
 ```
 output/
-└── 'model'
+├── .vcf2gwas_cache/          (created only when --resume is enabled)
+└── 'model'                   (e.g. Linear_Mixed_Model, PLINK2_Logistic, REGENIE_Quantitative)
     ├── 'phenotype'
     │   ├── QQ
-    │   │   └── QQ plot figure (.png)
+    │   │   └── QQ plot figure annotated with lambda_GC (.png/.svg/.pdf)
     │   ├── summary file (.txt)
-    │   ├── GEMMA output file (.txt)
-    │   ├── GEMMA log file (.txt)
+    │   ├── association output file (.assoc.txt) & engine log
     │   ├── best_p-values
-    │   │   ├── top 1% variants (.csv)
+    │   │   ├── top 1% variants (.csv, includes p_adj under -cm fdr)
     │   │   ├── top 0.1% variants (.csv)
-    │   │   └── top 0.01 variants (.csv)
+    │   │   └── top 0.01% variants (.csv)
+    │   ├── clumping          (when --clump is enabled)
+    │   │   └── clumped lead SNPs (.csv)
     │   ├── manhattan
-    │   │   └── manhattan plot figure (.png)
+    │   │   └── manhattan plot figure (.png/.svg/.pdf)
     │   └── significant SNP summary file (.csv)
-    ├── files
+    ├── Files
     │   └── files_'file'
-    │       ├── PLINK BED files (.bed, .bim, .fam, .nosex)
+    │       ├── PLINK BED files (.bed, .bim, .fam)
     │       ├── PLINK log file (.log)
-    │       ├── GEMMA relatedness matrix (.txt)
-    │       └── GEMMA log file (.log.txt)
-    ├── logs
+    │       ├── GEMMA relatedness matrix (.txt) & log
+    │       └── genotype PCA / combined covariate CSVs (when --geno-pca is used)
+    ├── Logs
     │   └── analysis log file (.txt)
     ├── QC
-    │   ├── phenotype QC plot (.png)
-    │   └── genotype QC plots (.png)
-    ├── summary
-    │   ├── summarized top SNPs (.csv)
+    │   ├── phenotype QC plot (.png/.svg/.pdf)
+    │   └── genotype QC plots (.png/.svg/.pdf)
+    ├── Summary
+    │   ├── summarized top/significant SNPs (.csv)
+    │   ├── gene comparison & overview tables (Upstream, Overlapping, Downstream)
+    │   ├── report_*.html     (when --html-report is enabled)
     │   └── top_SNPs
     │       └── phenotype top SNPs (.csv)
     └── vcf2gwas log file (.txt)

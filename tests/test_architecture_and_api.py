@@ -17,7 +17,7 @@ from vcf2gwas.utils import Converter, Lin_models, Post_analysis, QC
 
 
 def test_public_api_and_shim_imports_no_side_effects():
-    assert __version__ == "0.10.0"
+    assert __version__ == "0.11.0"
     assert GwasConfig is not None
     assert GwasResult is not None
     assert callable(run_gwas)
@@ -118,7 +118,7 @@ def test_ppoints_strictly_between_zero_and_one():
 
 
 def _bruteforce_nearest_genes(snps_df: pd.DataFrame, genes_df: pd.DataFrame, thresh: int) -> pd.DataFrame:
-    out_up_id, out_up_dist, out_dn_id, out_dn_dist = [], [], [], []
+    out_up_id, out_up_dist, out_ov_id, out_ov_dist, out_dn_id, out_dn_dist = [], [], [], [], [], []
     for _, row in snps_df.iterrows():
         c = str(row["chr"])
         pos = int(row["SNP_pos"])
@@ -126,9 +126,15 @@ def _bruteforce_nearest_genes(snps_df: pd.DataFrame, genes_df: pd.DataFrame, thr
         if g.empty:
             out_up_id.append(np.nan)
             out_up_dist.append(np.nan)
+            out_ov_id.append(np.nan)
+            out_ov_dist.append(np.nan)
             out_dn_id.append(np.nan)
             out_dn_dist.append(np.nan)
             continue
+        m_ov = g[(g["start"] <= pos) & (pos <= g["stop"])]
+        out_ov_id.append(m_ov.iloc[0]["ID"] if not m_ov.empty else np.nan)
+        out_ov_dist.append(0 if not m_ov.empty else np.nan)
+
         g["POSleft1"] = pos - g["stop"]
         g["POSleft2"] = pos - g["start"]
         posleft = "POSleft1" if g.POSleft1[g.POSleft1 > 0].min() < g.POSleft2[g.POSleft2 > 0].min() else "POSleft2"
@@ -151,6 +157,8 @@ def _bruteforce_nearest_genes(snps_df: pd.DataFrame, genes_df: pd.DataFrame, thr
             "SNP_ID": snps_df["SNP_ID"],
             "up_id": out_up_id,
             "up_dist": out_up_dist,
+            "ov_id": out_ov_id,
+            "ov_dist": out_ov_dist,
             "dn_id": out_dn_id,
             "dn_dist": out_dn_dist,
         }
@@ -213,12 +221,14 @@ def test_vectorized_gene_compare_matches_bruteforce_and_scales(tmp_path, dummy_l
     )
 
     oracle = _bruteforce_nearest_genes(snps_df, genes_df, thresh)
-    oracle = oracle.dropna(subset=["up_dist", "dn_dist"], how="all")
+    oracle = oracle.dropna(subset=["up_dist", "ov_dist", "dn_dist"], how="all")
 
     vec_map = {
         row[("", "SNP ID")]: (
             row[("Upstream gene", "ID")],
             row[("Upstream gene", "Distance")],
+            row[("Overlapping gene", "ID")],
+            row[("Overlapping gene", "Distance")],
             row[("Downstream gene", "ID")],
             row[("Downstream gene", "Distance")],
         )
@@ -226,12 +236,17 @@ def test_vectorized_gene_compare_matches_bruteforce_and_scales(tmp_path, dummy_l
     }
     assert len(vec_map) == len(oracle)
     for _, orow in oracle.iterrows():
-        up_id, up_d, dn_id, dn_d = vec_map[orow["SNP_ID"]]
+        up_id, up_d, ov_id, ov_d, dn_id, dn_d = vec_map[orow["SNP_ID"]]
         if pd.isna(orow["up_id"]):
             assert pd.isna(up_id) and pd.isna(up_d)
         else:
             assert up_id == orow["up_id"]
             assert int(up_d) == int(orow["up_dist"])
+        if pd.isna(orow["ov_id"]):
+            assert pd.isna(ov_id) and pd.isna(ov_d)
+        else:
+            assert ov_id == orow["ov_id"]
+            assert int(ov_d) == int(orow["ov_dist"])
         if pd.isna(orow["dn_id"]):
             assert pd.isna(dn_id) and pd.isna(dn_d)
         else:

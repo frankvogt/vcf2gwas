@@ -83,6 +83,10 @@ def change_model_dir_names(name: str) -> str:
         "-eigen": "Eigen_Decomposition",
         "-lmm": "Linear_Mixed_Model",
         "-bslmm": "Bayesian_Sparse_Linear_Mixed_Model",
+        "plink2_linear": "PLINK2_Linear",
+        "plink2_logistic": "PLINK2_Logistic",
+        "regenie_quantitative": "REGENIE_Quantitative",
+        "regenie_binary": "REGENIE_Binary",
     }
     name2 = name.removeprefix("-")
     if name in d:
@@ -197,6 +201,13 @@ class Logger:
         failed_count: Any,
         failed_list: Any,
         correction: str = "bonferroni",
+        engine: str = "gemma",
+        lambda_gc: dict[str, float] | None = None,
+        geno_pca: int | None = None,
+        geno: float | None = None,
+        mind: float | None = None,
+        hwe: float | None = None,
+        clump: bool = False,
     ) -> None:
         """Write summary of input variables, parameters, and results."""
         a = b = c = d = e = f = g = h = i = j = k = l = m = n = o = p = q = r = s = t = u = ""
@@ -209,6 +220,10 @@ class Logger:
             "eigen": "eigen-decomposition of relatedness matrix",
             "lmm": "linear mixed model",
             "bslmm": "bayesian sparse linear mixed model",
+            "plink2_linear": "PLINK2 linear GLM",
+            "plink2_logistic": "PLINK2 logistic/Firth GLM",
+            "regenie_quantitative": "REGENIE quantitative WGR",
+            "regenie_binary": "REGENIE binary Firth WGR",
         }
         lmm_method_dict = {
             "1": "Wald test",
@@ -271,14 +286,14 @@ class Logger:
             if gene_thresh != 100000:
                 r = f"\n- Gene comparison threshold: {gene_thresh}"
         if model != None:
-            f = f'\n- Model: "{model}" ({model_dict[model]})'
+            f = f'\n- Model: "{model}" ({model_dict.get(model, model)})'
         if N != None:
             if model in ["lm", "lmm"]:
-                g = f'\n- Test method: "{N}" ({lmm_method_dict[N]}) '
+                g = f'\n- Test method: "{N}" ({lmm_method_dict.get(N, N)}) '
             if model == "gk":
-                g = f'\n- Test method: "{N}" ({gk_method_dict[N]}) '
+                g = f'\n- Test method: "{N}" ({gk_method_dict.get(N, N)}) '
             if model == "bslmm":
-                g = f'\n- Test method: "{N}" ({bslmm_method_dict[N]}) '
+                g = f'\n- Test method: "{N}" ({bslmm_method_dict.get(N, N)}) '
         if filename != None:
             h = f'\n- Relatedness matrix filename: "{filename}"'
         if min_af != 0.01:
@@ -337,7 +352,22 @@ class Logger:
                 ar = f"\n  --transform {transform_metric}"
         au = ""
         if correction != "bonferroni":
-            au = f"\n  --correction {correction}"
+            au += f"\n  --correction {correction}"
+        if engine != "gemma":
+            au += f"\n  --engine {engine}"
+        if geno_pca is not None:
+            au += f"\n  --geno-pca {geno_pca}"
+        if geno is not None:
+            au += f"\n  --geno {geno}"
+        if mind is not None:
+            au += f"\n  --mind {mind}"
+        if hwe is not None:
+            au += f"\n  --hwe {hwe}"
+        if clump:
+            au += "\n  --clump"
+        if lambda_gc:
+            lam_disp = ", ".join(f"{k_p}: {v_l:.4f}" for k_p, v_l in sorted(lambda_gc.items()))
+            au += f"\n- Genomic inflation (lambda_GC): {lam_disp}"
         if failed_count > 0:
             at = f"\nGEMMA failed for {failed_count} phenotype(s) ({failed_list})"
         else:

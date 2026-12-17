@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import hashlib
 import math
 import os
 import shutil
@@ -14,8 +15,10 @@ import pandas as pd
 
 from vcf2gwas import __version__
 from vcf2gwas.annotation import Summary
+from vcf2gwas.checkpoint import CheckpointManager
 from vcf2gwas.config import GwasConfig, GwasResult, WorkerResult
 from vcf2gwas.dimred import label_point as _label_point, pca_calc as _pca_calc, pheno_transformation, umap_calc as _umap_calc
+from vcf2gwas.engines import get_engine
 from vcf2gwas.gemma import Gemma
 from vcf2gwas.io_utils import (
     Converter,
@@ -46,6 +49,7 @@ from vcf2gwas.parsing import delete_string as _delete_string, get_default_memory
 from vcf2gwas.plotting import configure_plot_style
 from vcf2gwas.postprocess import Post_analysis
 from vcf2gwas.qc import QC
+from vcf2gwas.report import generate_html_report
 
 
 class Starter:
@@ -384,8 +388,23 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
     covar_temp = [covar_file_path] if covar_file_path is not None else None
     covar_file = os.path.split(covar_file_path)[1] if covar_file_path is not None else None
 
-    model = set_model(config.lm, config.gk, config.eigen, config.lmm, config.bslmm)
+    engine_name = config.engine.lower().strip()
+    engine_obj = get_engine(engine_name)
+    if engine_name == "plink2":
+        model: str | None = "plink2_logistic" if config.binary else "plink2_linear"
+        post_model: str | None = "-lm"
+        post_n: str | None = "1"
+    elif engine_name == "regenie":
+        model = "regenie_binary" if config.binary else "regenie_quantitative"
+        post_model = "-lm"
+        post_n = "1"
+    else:
+        model = set_model(config.lm, config.gk, config.eigen, config.lmm, config.bslmm)
+        post_model = model
+        post_n = set_n(config.lm, config.gk, config.lmm, config.bslmm)
+
     model2 = change_model_dir_names(model) if model is not None else None
+    worker_ckpt = CheckpointManager(config.output, enabled=config.resume)
 
     pc_prefix = set_pc_prefix(pheno_file, covar_file, "_")
     if model in ["-gk", "-eigen"]:
@@ -520,12 +539,56 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
         Log.print_log("Filtering and converting files\n")
         os.rename(f"{subset}.vcf.gz", f"{subset2}.vcf.gz")
 
-        Log.print_log("Converting to PLINK BED..")
-        timer = time.perf_counter()
-        Converter.make_bed(
-            subset2, chrom, config.memory, config.threads, list1, sex_file=sex_file, split_par=split_par
+        vcf_stat = os.stat(config.vcf) if os.path.isfile(config.vcf) else None
+        bed_key = worker_ckpt.hash_params(
+            {
+                "vcf_name": os.path.basename(config.vcf),
+                "vcf_size": vcf_stat.st_size if vcf_stat is not None else 0,
+                "vcf_mtime_ns": vcf_stat.st_mtime_ns if vcf_stat is not None else 0,
+                "samples": sorted(list1),
+                "chrom": chrom,
+                "geno": config.geno,
+                "mind": config.mind,
+                "hwe": config.hwe,
+                "split_par": split_par,
+            },
+            [sex_file],
         )
-        Log.print_log(f"Successfully converted to PLINK BED (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})\n")
+        cached_bed = worker_ckpt.get_cached_bed(bed_key)
+        if cached_bed is not None:
+            for ext in ("bed", "bim", "fam"):
+                shutil.copy2(f"{cached_bed}.{ext}", f"{subset2}.{ext}")
+            Log.print_log("Resumed PLINK BED files from checkpoint cache\n")
+        else:
+            Log.print_log("Converting to PLINK BED..")
+            timer = time.perf_counter()
+            bed_kwargs: dict[str, Any] = {"sex_file": sex_file, "split_par": split_par}
+            if config.geno is not None:
+                bed_kwargs["geno"] = config.geno
+            if config.mind is not None:
+                bed_kwargs["mind"] = config.mind
+            if config.hwe is not None:
+                bed_kwargs["hwe"] = config.hwe
+            Converter.make_bed(
+                subset2,
+                chrom,
+                config.memory,
+                config.threads,
+                list1,
+                **bed_kwargs,
+            )
+            Log.print_log(f"Successfully converted to PLINK BED (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})\n")
+            worker_ckpt.save_bed(bed_key, subset2)
+
+        n_vars_bed, n_samples_bed = Converter.count_plink_bed(subset2)
+        if n_vars_bed is not None:
+            Log.print_log(f"Variants remaining after PLINK QC: {n_vars_bed}")
+            if n_vars_bed == 0:
+                raise_error(ValueError, "No variants remain after PLINK QC filtering!", Log)
+        if n_samples_bed is not None:
+            Log.print_log(f"Samples remaining after PLINK QC: {n_samples_bed}")
+            if n_samples_bed == 0:
+                raise_error(ValueError, "No samples remain after PLINK QC filtering!", Log)
 
         if not keep:
             Converter.remove_files(subset, pheno_file, subset2, snp_file2)
@@ -563,7 +626,7 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
             cols2: list[str] = []
             if model == "-lmm":
                 Log.print_log("No covariate file specified, continuing without")
-        elif model in ["-lm", "-lmm"]:
+        elif model in ["-lm", "-lmm"] or engine_name in ("plink2", "regenie"):
             Y_sel = [i + 1 for i in range(length2)] if B else (Y or [])
             covar_file_name = Processing.make_covarfile(fam, pheno_subset2, subset2, Y_sel, Log)
             Y_sel = []
@@ -585,8 +648,9 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
             fam["results"] = 1
             fam.to_csv(f"{subset2}.fam", sep=" ", header=False)
 
+        engine_label = engine_name.upper()
         Log.print_log("Editing .fam file successful\n")
-        Log.print_log("Initialising GEMMA\n")
+        Log.print_log(f"Initialising {engine_label}\n")
 
         if not cols1:
             cols1 = set_cols(cols1, X_sel, pheno_subset1)
@@ -614,10 +678,10 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
         top_all: list[list[str]] = []
 
         if model is None:
-            Log.print_log("GEMMA can't be executed since no model was specified!\n")
+            Log.print_log(f"{engine_label} can't be executed since no model was specified!\n")
             result.return_codes.append("0")
         else:
-            Log.print_log("Running GEMMA\n")
+            Log.print_log(f"Running {engine_label}\n")
             Log.print_log(f'Phenotypes to analyze: {listtostring(columns, ", ")}\n')
             timer = time.perf_counter()
 
@@ -657,37 +721,77 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
                 N_list.append(N_vals)
                 path_list.append(path_temp)
 
-                if model in ("-eigen", "-lmm") and filename is None:
-                    filename, gk_code = Gemma.rel_matrix(prefix, Log, covar_file_name, pc_prefix)
-                    if gk_code != "0":
-                        result.return_codes.append(gk_code)
-                        Gemma.write_returncodes(gk_code, pc_prefix, worker_temp)
+                if engine_name == "gemma" and model in ("-eigen", "-lmm") and filename is None:
+                    fam_hash = ""
+                    if os.path.isfile(f"{prefix}.fam"):
+                        with open(f"{prefix}.fam", "rb") as f_fh:
+                            fam_hash = hashlib.sha256(f_fh.read()).hexdigest()[:16]
+                    covar_hash = ""
+                    if covar_file_name is not None and os.path.isfile(covar_file_name):
+                        with open(covar_file_name, "rb") as c_fh:
+                            covar_hash = hashlib.sha256(c_fh.read()).hexdigest()[:16]
+                    gk_key = worker_ckpt.hash_params(
+                        {"bed_key": bed_key, "fam": fam_hash, "covar_hash": covar_hash},
+                    )
+                    cached_gk = worker_ckpt.get_cached_file("kinship", gk_key, "rel.cXX.txt")
+                    if cached_gk is not None:
+                        rel_target = f"{prefix}.cXX.txt"
+                        shutil.copy2(cached_gk, rel_target)
+                        filename = rel_target
+                        Log.print_log("Resumed relatedness matrix from checkpoint cache")
+                    else:
+                        filename, gk_code = Gemma.rel_matrix(prefix, Log, covar_file_name, pc_prefix)
+                        if gk_code != "0":
+                            result.return_codes.append(gk_code)
+                            Gemma.write_returncodes(gk_code, pc_prefix, worker_temp)
+                        elif filename is not None:
+                            worker_ckpt.save_file("kinship", gk_key, filename, "rel.cXX.txt")
 
-            gemma_tasks = [
-                (
-                    p1,
-                    p2,
-                    model,
-                    n,
-                    n_arg,
-                    p_out,
-                    Log,
-                    filename,
-                    filename2,
-                    pca,
-                    covar_file_name,
-                    col_lbl,
-                    i_list2,
-                    burn,
-                    sampling,
-                    snpmax,
-                    pc_prefix,
-                    worker_temp,
-                )
-                for p1, p2, n_arg, p_out, col_lbl in zip(prefix_list, prefix2_list, N_list, path_list, i_list)
-            ]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, config.threads)) as executor:
-                codes = list(executor.map(_run_gemma_item, gemma_tasks))
+            if engine_name == "gemma":
+                gemma_tasks = [
+                    (
+                        p1,
+                        p2,
+                        model,
+                        n,
+                        n_arg,
+                        p_out,
+                        Log,
+                        filename,
+                        filename2,
+                        pca,
+                        covar_file_name,
+                        col_lbl,
+                        i_list2,
+                        burn,
+                        sampling,
+                        snpmax,
+                        pc_prefix,
+                        worker_temp,
+                    )
+                    for p1, p2, n_arg, p_out, col_lbl in zip(prefix_list, prefix2_list, N_list, path_list, i_list)
+                ]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, config.threads)) as executor:
+                    codes = list(executor.map(_run_gemma_item, gemma_tasks))
+            else:
+                codes = [
+                    engine_obj.run_association(
+                        bfile_prefix=p1,
+                        prefix2=p2,
+                        out_path=p_out or path,
+                        Log=Log,
+                        pheno_label=col_lbl,
+                        pheno_col_idx=n_arg[0] if n_arg else 1,
+                        covar_file_name=covar_file_name,
+                        pc_prefix=pc_prefix,
+                        dir_temp=worker_temp,
+                        memory=config.memory,
+                        threads=config.threads,
+                        chrom=chrom,
+                        binary=config.binary,
+                    )
+                    for p1, p2, n_arg, p_out, col_lbl in zip(prefix_list, prefix2_list, N_list, path_list, i_list)
+                ]
             result.return_codes.extend(codes)
 
             timer_total = round(time.perf_counter() - timer, 2)
@@ -695,18 +799,18 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
                 raise ChildProcessError()
 
             Post_analysis.get_gemma_success(i_list, prefix2_list, path_list, columns, i_list2, worker_temp)
-            Log.print_log(f"\nGEMMA completed successfully (Duration: {runtime_format(timer_total)})\n")
+            Log.print_log(f"\nAssociation stage completed successfully (Duration: {runtime_format(timer_total)})\n")
 
-            Log.print_log("Analyzing GEMMA results\n")
+            Log.print_log("Analyzing association results\n")
             for p2, path_temp, col_lbl in zip(prefix2_list, path_list, i_list):
                 if path_temp is not None:
-                    Post_analysis.run_postprocessing(
+                    post_meta = Post_analysis.run_postprocessing(
                         top_ten,
                         top_sig,
                         top_all,
                         Log,
-                        model,
-                        n,
+                        post_model,
+                        post_n,
                         p2,
                         path_temp,
                         n_top,
@@ -716,8 +820,23 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
                         noplot,
                         worker_temp,
                         correction=correction,
+                        suggestive=config.suggestive,
+                        plot_format=config.plot_format,
+                        clump=config.clump,
+                        clump_p1=config.clump_p1,
+                        clump_r2=config.clump_r2,
+                        clump_kb=config.clump_kb,
+                        bfile_prefix=subset2,
+                        memory=config.memory,
+                        threads=config.threads,
+                        chrom=chrom,
                     )
-            Log.print_log("Analysis of GEMMA results completed successfully\n")
+                    if post_meta.get("lambda_gc") is not None:
+                        result.lambda_gc[col_lbl] = float(post_meta["lambda_gc"])
+                    if post_meta.get("clump_file") is not None:
+                        result.clump_paths.append(str(post_meta["clump_file"]))
+                    result.plot_paths.extend(post_meta.get("plot_files", []))
+            Log.print_log("Analysis of association results completed successfully\n")
 
         Log.print_log("Starting clean-up\n")
         if model not in ("-gk", "-eigen", None):
@@ -787,6 +906,24 @@ def run_gwas(config: GwasConfig) -> GwasResult:
     make_dir(qc_dir)
 
     try:
+        engine_name = config.engine.lower().strip()
+        get_engine(engine_name)
+        if config.geno_pca is not None and config.geno_pca < 1:
+            raise ValueError(f"--geno-pca must be >= 1 (got {config.geno_pca})")
+        if config.geno is not None and not (0.0 <= config.geno <= 1.0):
+            raise ValueError(f"--geno must be between 0.0 and 1.0 (got {config.geno})")
+        if config.mind is not None and not (0.0 <= config.mind <= 1.0):
+            raise ValueError(f"--mind must be between 0.0 and 1.0 (got {config.mind})")
+        if config.hwe is not None and not (0.0 < config.hwe <= 1.0):
+            raise ValueError(f"--hwe must be in (0.0, 1.0] (got {config.hwe})")
+        if engine_name in ("plink2", "regenie") and (
+            config.gk is not None or config.eigen or config.bslmm is not None or config.lmm is not None or config.multi
+        ):
+            raise SyntaxError(
+                f"--engine {engine_name} does not support GEMMA-specific options (-gk, -eigen, -lmm, -bslmm, -multi)"
+            )
+
+        ckpt = CheckpointManager(out_dir, enabled=config.resume)
         snp_file2 = config.vcf
         if not snp_file2.endswith((".vcf", ".vcf.gz")):
             raise ValueError("VCF file is neither in .vcf or .vcf.gz format")
@@ -824,7 +961,10 @@ def run_gwas(config: GwasConfig) -> GwasResult:
         transform_switch = transform_metric is not None
         umap_n = config.UMAP
         pca_n = config.PCA
+        geno_pca_n = config.geno_pca
         geno_pca_switch = False
+        combine_covar_pca = False
+        orig_covar_path: str | None = None
         umap_switch2 = False
         pca_switch2 = False
 
@@ -834,10 +974,19 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             ascovariate = False
         if covar_in is not None and ascovariate:
             raise SyntaxError("Only one covariate file allowed, cannot use both -cf/--cfile and -asc/--ascovariate")
+        elif geno_pca_n is not None and ascovariate:
+            raise SyntaxError("Only one covariate source allowed, cannot combine --geno-pca with -asc/--ascovariate")
         elif covar_in is not None:
             if covar_in.lower() == "pca":
                 covar_in = os.path.join(dir_temp, "vcf2gwas_geno_pca.csv")
                 geno_pca_switch = True
+            elif geno_pca_n is not None:
+                geno_pca_switch = True
+                combine_covar_pca = True
+                orig_covar_path = covar_in
+        elif geno_pca_n is not None:
+            covar_in = os.path.join(dir_temp, "vcf2gwas_geno_pca.csv")
+            geno_pca_switch = True
         elif ascovariate:
             if switch:
                 raise SyntaxError("Only one phenotype file is allowed when employing -asc/--ascovariate")
@@ -861,7 +1010,12 @@ def run_gwas(config: GwasConfig) -> GwasResult:
         eigen = config.eigen
         lmm = config.lmm
         bslmm = config.bslmm
-        model = set_model(lm, gk, eigen, lmm, bslmm)
+        if engine_name == "plink2":
+            model: str | None = "plink2_logistic" if config.binary else "plink2_linear"
+        elif engine_name == "regenie":
+            model = "regenie_binary" if config.binary else "regenie_quantitative"
+        else:
+            model = set_model(lm, gk, eigen, lmm, bslmm)
         if model == "-bslmm" and covar is not None:
             raise SyntaxError("GEMMA doesn't support adding Covariates when running BSLMM")
         if model in ["-gk", "-eigen"]:
@@ -884,6 +1038,9 @@ def run_gwas(config: GwasConfig) -> GwasResult:
         snp_total: int | str = 0
         snp_sig: int | str = 0
         failed_list_str = ""
+        all_lambda_gc: dict[str, float] = {}
+        all_clump_files: list[str] = []
+        html_report_path: str | None = None
 
         with Logger(pc_prefix, path) as Log:
             Log.just_log(f"\nvcf2gwas v{version} \n")
@@ -908,7 +1065,9 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             if pheno_files is not None:
                 Log.print_log(f'Phenotype file(s): {listtostring(pheno_files, ", ")}')
             if covar is not None:
-                if geno_pca_switch:
+                if combine_covar_pca:
+                    Log.print_log(f"Covariate file: {covar} + {geno_pca_n} genotype principal components")
+                elif geno_pca_switch:
                     Log.print_log("Covariates: principal components of genotype file")
                 elif umap_switch2:
                     Log.print_log("Covariates: UMAP embeddings of phenotype file")
@@ -939,22 +1098,24 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                 X = pheno_switcher(pheno_files_temp, list(X))
 
             Y: Any = config.covar
-            n_pca = 2
-            if geno_pca_switch:
-                if Y is None:
+            n_pca = geno_pca_n if geno_pca_n is not None else 2
+            if geno_pca_switch and not combine_covar_pca:
+                if Y is None and geno_pca_n is None:
                     Y = ["2"]
                     Log.print_log("Info: no number of principal components specified, now using 2 PCs for the analysis")
-                n_pca = int(listtostring(Y) or "2")
+                if geno_pca_n is None:
+                    n_pca = int(listtostring(Y) or "2")
                 Y = None
             if covar_temp is None:
                 Y = None
             Y_org = Y
             if covar_temp is not None and Y is not None:
                 Y = pheno_switcher(covar_temp, list(Y))
+            user_covar_sel: list[int] | None = list(Y) if (combine_covar_pca and Y is not None and not config.allcovariates) else None
 
             A = config.allphenotypes
             B = config.allcovariates
-            if umap_switch2 or pca_switch2 or geno_pca_switch:
+            if umap_switch2 or pca_switch2 or (geno_pca_switch and not combine_covar_pca):
                 B = True
             if A and X is not None:
                 X = None
@@ -1140,7 +1301,7 @@ def run_gwas(config: GwasConfig) -> GwasResult:
 
                     if not noqc:
                         try:
-                            QC.pheno_QC(df, X, qc_dir)
+                            QC.pheno_QC(df, X, qc_dir, plot_format=config.plot_format)
                             Log.print_log("Phenotype distribution(s) successfully plotted")
                         except Exception as e:
                             raise_error(RuntimeError, e, Log)
@@ -1212,23 +1373,61 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             if not noqc:
                 Log.print_log("\nStarting genotype Quality Control..")
                 timer = time.perf_counter()
-                QC.geno_QC(snp_file2_org, dir_temp, qc_dir, chrom_list, Log)
+                QC.geno_QC(snp_file2_org, dir_temp, qc_dir, chrom_list, Log, plot_format=config.plot_format)
                 Log.print_log(f"Quality control successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
 
-            Log.print_log(f"\nFiltering SNPs..\nMinor allele frequency: {min_af}")
-            timer = time.perf_counter()
-            Converter.filter_snps(min_af, snp_file2_org, snp_file2_filtered, chr_str)
-            Log.print_log(f"SNPs successfully filtered (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+            before_vars = Converter.count_variants_vcf(snp_file2_org)
+            if before_vars is not None:
+                Log.print_log(f"\nVariants before filtering: {before_vars}")
+
+            vcf_cache_key = ckpt.hash_params({"minaf": min_af, "chr": chr_str}, [snp_file2_org])
+            cached_vcf = ckpt.get_cached_file("filtered_vcf", vcf_cache_key, snp_file)
+            if cached_vcf is not None:
+                shutil.copy2(cached_vcf, snp_file2_filtered)
+                Log.print_log(f"Resumed filtered VCF from checkpoint cache (minaf={min_af})")
+            else:
+                Log.print_log(f"\nFiltering SNPs..\nMinor allele frequency: {min_af}")
+                timer = time.perf_counter()
+                Converter.filter_snps(min_af, snp_file2_org, snp_file2_filtered, chr_str)
+                Log.print_log(f"SNPs successfully filtered (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                ckpt.save_file("filtered_vcf", vcf_cache_key, snp_file2_filtered, snp_file)
+
+            after_vars = Converter.count_variants_vcf(snp_file2_filtered)
+            if after_vars is not None:
+                Log.print_log(f"Variants after filtering (minaf={min_af}): {after_vars}")
+                if after_vars == 0:
+                    raise_error(
+                        ValueError,
+                        "No variants remain after SNP filtering! Relax -q/--minaf or -chr filters.",
+                        Log,
+                    )
             if os.path.exists(f"{snp_file2_org}.csi"):
                 os.remove(f"{snp_file2_org}.csi")
 
             covar_cols: list[str] = []
+            pca_csv_path = os.path.join(dir_temp, "vcf2gwas_geno_pca.csv")
             if geno_pca_switch:
-                Log.print_log("\nExtracting principal components from VCF file..")
-                timer = time.perf_counter()
-                list1 = Processing.process_snp_file(snp_file2_filtered)
-                covar_cols = Processing.pca_analysis2(snp_file2_filtered, n_pca, memory, threads, chrom, list1, dir_temp)
-                Log.print_log(f"PCA successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                pca_key = ckpt.hash_params({"vcf_key": vcf_cache_key, "n_pca": n_pca, "minaf": min_af, "chr": chr_str})
+                cached_pca = ckpt.get_cached_file("geno_pca", pca_key, "vcf2gwas_geno_pca.csv")
+                if cached_pca is not None:
+                    shutil.copy2(cached_pca, pca_csv_path)
+                    covar_cols = pd.read_csv(pca_csv_path, index_col=0, nrows=0).columns.astype(str).tolist()
+                    Log.print_log("Resumed genotype PCA covariates from checkpoint cache")
+                else:
+                    Log.print_log("\nExtracting principal components from VCF file..")
+                    timer = time.perf_counter()
+                    list1 = Processing.process_snp_file(snp_file2_filtered)
+                    covar_cols = Processing.pca_analysis2(snp_file2_filtered, n_pca, memory, threads, chrom, list1, dir_temp)
+                    Log.print_log(f"PCA successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                    ckpt.save_file("geno_pca", pca_key, pca_csv_path, "vcf2gwas_geno_pca.csv")
+
+                if combine_covar_pca and orig_covar_path is not None:
+                    combined_path = os.path.join(dir_temp, "vcf2gwas_combined_covar.csv")
+                    covar2, covar_cols = Processing.merge_covar_and_pca(
+                        orig_covar_path, pca_csv_path, combined_path, selected_covar_cols=user_covar_sel
+                    )
+                    B = True
+                    Log.print_log(f"Merged covariate file and genotype PCs into {len(covar_cols)} total covariates")
 
             # Build per-worker configurations directly (no argv rewriting or subprocess re-invocation)
             base_worker_cfg = dataclasses.replace(
@@ -1347,7 +1546,9 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                 path3 = os.path.join(path2, "top_SNPs")
                 prefix_list = [set_pc_prefix(pf_name, covar, "_") for pf_name in pheno_list]
                 last_pc_prefix3 = prefix_list[-1] if prefix_list else ""
-                filenames, str_list = Summary.summarizer(path3, path2, last_pc_prefix3, snp_prefix, n_top, Log, prefix_list)
+                filenames, str_list = Summary.summarizer(
+                    path3, path2, last_pc_prefix3, snp_prefix, n_top, Log, prefix_list, plot_format=config.plot_format
+                )
                 temp_res, file_dict = Summary.ind_summary(path2, filenames, str_list, dir_temp)
                 filenames, str_list = temp_res[0], temp_res[1]
                 if gene_file is not None:
@@ -1403,10 +1604,12 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                     if folder in pheno_temp:
                         os.rename(os.path.join(path5, folder), os.path.join(path5, f"{folder}_{timestamp2}"))
 
-            if geno_pca_switch and covar2 is not None:
+            if geno_pca_switch and os.path.isfile(pca_csv_path):
                 for folder in os.listdir(path5):
                     if folder.endswith(timestamp2):
-                        shutil.copy(covar2, os.path.join(path5, folder, f"{snp_prefix}_PCA.csv"))
+                        shutil.copy(pca_csv_path, os.path.join(path5, folder, f"{snp_prefix}_PCA.csv"))
+                        if combine_covar_pca and covar2 is not None and os.path.isfile(covar2):
+                            shutil.copy(covar2, os.path.join(path5, folder, f"{snp_prefix}_combined_covar.csv"))
 
             if umap_switch or pca_switch or umap_switch2 or pca_switch2:
                 switch_names = ["UMAP", "PCA"]
@@ -1461,7 +1664,7 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                     for f_item in os.listdir(path2):
                         if "temp_summary" in f_item:
                             os.remove(os.path.join(path2, f_item))
-            if Y is not None and covar_temp is not None:
+            if Y is not None and covar_temp is not None and not combine_covar_pca:
                 Y_resolved, _Y_names_list = pheno_switcher2(covar_temp, Y_org, Y)
                 Y_disp = listtostring(Y_resolved, ", ")
             if geno_pca_switch:
@@ -1477,6 +1680,9 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             all_ind = [wr.ind_count for wr in worker_results if wr.ind_count is not None]
             all_gemma_ind = [c for wr in worker_results for c in wr.gemma_ind_counts]
             all_failed = [f for wr in worker_results for f in wr.failed_phenotypes]
+            all_lambda_gc = {k: v for wr in worker_results for k, v in wr.lambda_gc.items()}
+            all_clump_files = [p for wr in worker_results for p in wr.clump_paths]
+            all_plot_paths = [p for wr in worker_results for p in wr.plot_paths]
 
             snp_total = _format_range_ints(all_snp_total)
             snp_sig = "-" if noplot else _format_range_ints(all_snp_sig)
@@ -1484,6 +1690,26 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             ind_count_disp = _format_range_ints(all_ind, zero_as_dash=True)
             gemma_count_disp = _format_range_ints(all_gemma_ind, zero_as_dash=True)
             failed_list_str = listtostring(all_failed, ",") or ""
+
+            if config.html_report:
+                html_report_path = generate_html_report(
+                    out_dir=path,
+                    version=version,
+                    engine=engine_name,
+                    model=model2_temp,
+                    correction=correction,
+                    snp_prefix=snp_prefix,
+                    timestamp=timestamp2,
+                    snp_total=snp_total,
+                    snp_sig=snp_sig,
+                    ind_count=ind_count_disp,
+                    runtime_seconds=round(time.perf_counter() - start, 2),
+                    lambda_gc=all_lambda_gc,
+                    plot_paths=all_plot_paths,
+                    clump_files=all_clump_files,
+                    summary_dir=summary_dir_out,
+                )
+                Log.print_log(f'Interactive HTML report saved as "{html_report_path}"')
 
             input_str = config.command_str or f"vcf2gwas -v {config.vcf}"
             Log.summary(
@@ -1537,6 +1763,13 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                 len(all_failed),
                 failed_list_str,
                 correction=correction,
+                engine=engine_name,
+                lambda_gc=all_lambda_gc,
+                geno_pca=config.geno_pca,
+                geno=config.geno,
+                mind=config.mind,
+                hwe=config.hwe,
+                clump=config.clump,
             )
 
         if model is not None:
@@ -1555,6 +1788,10 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             failed_phenotypes=all_failed,
             worker_results=worker_results,
             runtime_seconds=round(time.perf_counter() - start, 2),
+            engine=engine_name,
+            lambda_gc=all_lambda_gc,
+            clump_files=all_clump_files,
+            html_report=html_report_path,
         )
     finally:
         shutil.rmtree(dir_temp, ignore_errors=True)

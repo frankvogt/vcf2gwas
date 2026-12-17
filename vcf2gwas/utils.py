@@ -7,7 +7,9 @@ from __future__ import annotations
 import subprocess
 
 from vcf2gwas.annotation import Summary
+from vcf2gwas.checkpoint import CheckpointManager
 from vcf2gwas.dimred import label_point, pca_calc, pheno_transformation, umap_calc
+from vcf2gwas.engines import GemmaEngine, Plink2Engine, RegenieEngine, get_engine
 from vcf2gwas.gemma import Gemma
 from vcf2gwas.io_utils import (
     Converter,
@@ -41,6 +43,7 @@ from vcf2gwas.plotting import (
     _adjust_plot_texts,
     benjamini_hochberg,
     bslmm_diagnostics,
+    compute_lambda_gc,
     configure_plot_style,
     fontsize,
     fontsize2,
@@ -56,17 +59,22 @@ from vcf2gwas.plotting import (
 )
 from vcf2gwas.postprocess import Bslmm, Lin_models, Post_analysis
 from vcf2gwas.qc import QC
+from vcf2gwas.report import generate_html_report
 from vcf2gwas.subprocess_utils import _run_subprocess, check_external_tools
 
 __all__ = [
     "Bslmm",
+    "CheckpointManager",
     "Converter",
     "Gemma",
+    "GemmaEngine",
     "Lin_models",
     "Logger",
+    "Plink2Engine",
     "Post_analysis",
     "Processing",
     "QC",
+    "RegenieEngine",
     "Starter",
     "Summary",
     "_adjust_plot_texts",
@@ -78,6 +86,7 @@ __all__ = [
     "check_files",
     "check_files2",
     "check_files3",
+    "compute_lambda_gc",
     "concat_lists",
     "configure_plot_style",
     "custom_warning",
@@ -89,6 +98,8 @@ __all__ = [
     "fontsize5",
     "fontsize6",
     "format_data",
+    "generate_html_report",
+    "get_engine",
     "get_font_sizes",
     "get_log_path",
     "label_point",

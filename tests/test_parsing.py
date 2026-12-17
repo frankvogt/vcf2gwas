@@ -15,7 +15,7 @@ from vcf2gwas.parsing import (
 
 
 def test_version_matches_package():
-    assert __version__ == "0.10.0"
+    assert __version__ == "0.11.0"
     assert set_version_number() == __version__
 
 
@@ -113,3 +113,13 @@ def test_main_invokes_run_gwas_in_process(monkeypatch, tmp_path):
     assert called_install["ok"] is True
     assert captured["config"].lm == 1
     assert captured["config"].vcf.endswith("example.vcf.gz")
+
+    # Non-GEMMA engines (plink2/regenie) allow -cf covariates without -lm/-lmm
+    rc_reg = main_mod.main(
+        "20260101_000002",
+        ["-v", "a.vcf.gz", "-pf", "p.csv", "-p", "1", "-cf", "c.csv", "-ac", "--geno-pca", "2", "--engine", "regenie"],
+    )
+    assert rc_reg == 0
+    assert captured["config"].engine == "regenie"
+    assert captured["config"].cfile == "c.csv"
+    assert captured["config"].geno_pca == 2

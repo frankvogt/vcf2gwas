@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections import Counter
 from collections.abc import Sequence
 from typing import Any
@@ -27,16 +28,72 @@ def _prepare_gene_index(gene_df: pd.DataFrame) -> dict[str, dict[str, Any]]:
         stops = grp["stop"].to_numpy(dtype=np.int64)
         stops_order = np.argsort(stops, kind="mergesort")
         starts_order = np.argsort(starts, kind="mergesort")
+        stops_by_start = stops[starts_order]
+        prefix_max_stop = np.maximum.accumulate(stops_by_start) if len(stops_by_start) > 0 else stops_by_start
         indexed[str(chrom_key)] = {
             "starts_sorted": starts[starts_order],
             "starts_order": starts_order,
             "stops_sorted": stops[stops_order],
             "stops_order": stops_order,
+            "stops_by_start": stops_by_start,
+            "prefix_max_stop": prefix_max_stop,
             "ids": grp["ID"].to_numpy(dtype=object) if has_id else None,
             "names": grp["name"].to_numpy(dtype=object) if has_name else None,
             "comments": grp["comment"].to_numpy(dtype=object) if has_comment else None,
         }
     return indexed
+
+
+def _overlapping_genes_for_chrom(
+    pos_arr: np.ndarray,
+    chrom_idx: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Find genes containing each SNP position (start <= pos <= stop, distance == 0)."""
+    m = len(pos_arr)
+    nan_obj = np.full(m, np.nan, dtype=object)
+    starts_sorted: np.ndarray = chrom_idx["starts_sorted"]
+    starts_order: np.ndarray = chrom_idx["starts_order"]
+    stops_by_start: np.ndarray = chrom_idx["stops_by_start"]
+    prefix_max_stop: np.ndarray = chrom_idx["prefix_max_stop"]
+
+    if len(starts_sorted) == 0 or m == 0:
+        return nan_obj.copy(), nan_obj.copy(), nan_obj.copy(), nan_obj.copy()
+
+    idx_right = np.searchsorted(starts_sorted, pos_arr, side="right") - 1
+    out_dist = nan_obj.copy()
+    best_rows = np.full(m, -1, dtype=np.int64)
+
+    for k in range(m):
+        i_r = int(idx_right[k])
+        pos = int(pos_arr[k])
+        if i_r < 0 or int(prefix_max_stop[i_r]) < pos:
+            continue
+        chosen = -1
+        j = i_r
+        while j >= 0 and int(prefix_max_stop[j]) >= pos:
+            if int(stops_by_start[j]) >= pos:
+                orig_idx = int(starts_order[j])
+                if chosen < 0 or orig_idx < chosen:
+                    chosen = orig_idx
+            j -= 1
+        if chosen >= 0:
+            out_dist[k] = 0
+            best_rows[k] = chosen
+
+    ok_mask = best_rows >= 0
+
+    def _gather(col_arr: np.ndarray | None) -> np.ndarray:
+        out = nan_obj.copy()
+        if col_arr is not None and np.any(ok_mask):
+            out[ok_mask] = col_arr[best_rows[ok_mask]]
+        return out
+
+    return (
+        out_dist,
+        _gather(chrom_idx["ids"]),
+        _gather(chrom_idx["names"]),
+        _gather(chrom_idx["comments"]),
+    )
 
 
 def _nearest_genes_for_chrom(
@@ -152,6 +209,7 @@ class Summary:
         n: int,
         Log: Any,
         prefix_list: Sequence[str],
+        plot_format: str = "png",
     ) -> tuple[list[str], list[list[str]]]:
         """Read per-phenotype top_SNPs CSVs and produce cross-phenotype summaries."""
         Log.print_log("Summarizing SNPs..")
@@ -266,7 +324,7 @@ class Summary:
                         plt.xlabel("SNP ID", fontsize=fs["fontsize"], fontweight="bold")
                         plt.yticks(np.arange(0, max(y) + 2, 1), fontsize=fs["fontsize2"], fontweight="bold")
                         plt.ylabel("Occurrence of SNP", fontsize=fs["fontsize"], fontweight="bold")
-                        plt.savefig(os.path.join(path2, f"summarized_{s}{pc_prefix}_{snp_prefix}.png"))
+                        plt.savefig(os.path.join(path2, f"summarized_{s}{pc_prefix}_{snp_prefix}.{plot_format}"))
                         plt.close()
                         values_list.append(values)
                     except Exception:
@@ -295,34 +353,44 @@ class Summary:
 
     @staticmethod
     def gff_converter(f: str) -> pd.DataFrame:
-        """Parse GFF3 file and extract gene intervals plus ID, Name, and Note/Description."""
+        """Parse GFF3/GTF (optionally .gz) file and extract gene intervals plus ID, Name, and Note/Description."""
         df = pd.read_csv(
             f,
             sep="\t",
             header=None,
             names=["chr", "source", "type", "start", "stop", "score", "strand", "phase", "attributes"],
             comment="#",
+            compression="infer",
         )
         df = df[df["type"] == "gene"].dropna(how="any").copy()
         l_id: list[Any] = []
         l_note: list[Any] = []
         l_name: list[Any] = []
         l_descr: list[Any] = []
+        gtf_kv_re = re.compile(r'([A-Za-z0-9_]+)\s+"([^"]*)"')
 
         for attr_str in df["attributes"].astype(str):
             gid: Any = np.nan
             note: Any = np.nan
             gname: Any = np.nan
             descr: Any = np.nan
-            for part in attr_str.split(";"):
-                if part.startswith("ID="):
-                    gid = part[3:]
-                elif part.startswith("Note="):
-                    note = part[5:]
-                elif part.startswith("Name="):
-                    gname = part[5:]
-                elif part.lower().startswith("description="):
-                    descr = part.split("=", 1)[1]
+            if "=" in attr_str and 'gene_id "' not in attr_str:
+                for part in attr_str.split(";"):
+                    part = part.strip()
+                    if part.startswith("ID="):
+                        gid = part[3:]
+                    elif part.startswith("Note="):
+                        note = part[5:]
+                    elif part.startswith("Name="):
+                        gname = part[5:]
+                    elif part.lower().startswith("description="):
+                        descr = part.split("=", 1)[1]
+            else:
+                gtf_map = {k.lower(): v for k, v in gtf_kv_re.findall(attr_str)}
+                gid = gtf_map.get("gene_id", gtf_map.get("id", np.nan))
+                gname = gtf_map.get("gene_name", gtf_map.get("name", gid))
+                note = gtf_map.get("note", gtf_map.get("gene_biotype", gtf_map.get("gene_type", np.nan)))
+                descr = gtf_map.get("description", np.nan)
             l_id.append(gid)
             l_note.append(note)
             l_name.append(gname)
@@ -377,12 +445,22 @@ class Summary:
 
         for gene_file, gene_file_path in zip(gene_files, gene_file_paths):
             Log.print_log(f"Checking {gene_file}..")
-            if gene_file_path.endswith(".gff"):
+            lower_path = gene_file_path.lower()
+            gff_exts = (".gff", ".gff3", ".gtf", ".gff.gz", ".gff3.gz", ".gtf.gz")
+            if lower_path.endswith(gff_exts):
                 df_raw = Summary.gff_converter(gene_file_path)
-                gene_file_name = gene_file.removesuffix(".gff")
+                gene_file_name = gene_file
+                for ext in (".gff3.gz", ".gff.gz", ".gtf.gz", ".gff3", ".gff", ".gtf"):
+                    if gene_file_name.lower().endswith(ext):
+                        gene_file_name = gene_file_name[: -len(ext)]
+                        break
             else:
-                df_raw = pd.read_csv(gene_file_path, sep=",")
-                gene_file_name = gene_file.removesuffix(".csv")
+                df_raw = pd.read_csv(gene_file_path, sep=",", compression="infer")
+                gene_file_name = gene_file
+                for ext in (".csv.gz", ".csv"):
+                    if gene_file_name.lower().endswith(ext):
+                        gene_file_name = gene_file_name[: -len(ext)]
+                        break
 
             path2 = os.path.join(path, gene_file_name)
             make_dir(path2)
@@ -420,6 +498,10 @@ class Summary:
                 gene_id_left = np.full(n_snps, np.nan, dtype=object)
                 gene_annot_left = np.full(n_snps, np.nan, dtype=object)
                 gene_comment_left = np.full(n_snps, np.nan, dtype=object)
+                gene_dist_ov = np.full(n_snps, np.nan, dtype=object)
+                gene_id_ov = np.full(n_snps, np.nan, dtype=object)
+                gene_annot_ov = np.full(n_snps, np.nan, dtype=object)
+                gene_comment_ov = np.full(n_snps, np.nan, dtype=object)
                 gene_dist_right = np.full(n_snps, np.nan, dtype=object)
                 gene_id_right = np.full(n_snps, np.nan, dtype=object)
                 gene_annot_right = np.full(n_snps, np.nan, dtype=object)
@@ -433,6 +515,7 @@ class Summary:
                     if chrom_idx is None:
                         continue
                     mask = snp_chrs == chrom_val
+                    pos_slice = snp_pos[mask]
                     (
                         dl,
                         idl,
@@ -442,11 +525,16 @@ class Summary:
                         idr,
                         nr,
                         cr,
-                    ) = _nearest_genes_for_chrom(snp_pos[mask], chrom_idx, gene_thresh)
+                    ) = _nearest_genes_for_chrom(pos_slice, chrom_idx, gene_thresh)
+                    ov_d, ov_id, ov_n, ov_c = _overlapping_genes_for_chrom(pos_slice, chrom_idx)
                     gene_dist_left[mask] = dl
                     gene_id_left[mask] = idl
                     gene_annot_left[mask] = nl
                     gene_comment_left[mask] = cl
+                    gene_dist_ov[mask] = ov_d
+                    gene_id_ov[mask] = ov_id
+                    gene_annot_ov[mask] = ov_n
+                    gene_comment_ov[mask] = ov_c
                     gene_dist_right[mask] = dr
                     gene_id_right[mask] = idr
                     gene_annot_right[mask] = nr
@@ -462,14 +550,24 @@ class Summary:
                 values["gene_name(up)"] = gene_annot_left.tolist()
                 values["gene_distance(up)"] = gene_dist_left.tolist()
                 values["SNP_pos"] = pos_col
+                values["gene_ID(overlap)"] = gene_id_ov.tolist()
+                values["gene_comment(overlap)"] = gene_comment_ov.tolist()
+                values["gene_name(overlap)"] = gene_annot_ov.tolist()
+                values["gene_distance(overlap)"] = gene_dist_ov.tolist()
                 values["gene_distance(down)"] = gene_dist_right.tolist()
                 values["gene_name(down)"] = gene_annot_right.tolist()
                 values["gene_comment(down)"] = gene_comment_right.tolist()
                 values["gene_ID(down)"] = gene_id_right.tolist()
 
-                values = values.sort_values(by=["gene_distance(up)", "gene_distance(down)"])
-                values = values.dropna(subset=["gene_distance(up)", "gene_distance(down)"], how="all")
-                for col_name in ("gene_distance(up)", "gene_distance(down)"):
+                values = values.sort_values(
+                    by=["gene_distance(overlap)", "gene_distance(up)", "gene_distance(down)"],
+                    na_position="last",
+                )
+                values = values.dropna(
+                    subset=["gene_distance(overlap)", "gene_distance(up)", "gene_distance(down)"],
+                    how="all",
+                )
+                for col_name in ("gene_distance(up)", "gene_distance(overlap)", "gene_distance(down)"):
                     try:
                         values[col_name] = values[col_name].astype("Int32")
                     except Exception:
@@ -480,26 +578,41 @@ class Summary:
                 except Exception:
                     has_count = False
 
-                if len(values.columns) == 13:
+                if len(values.columns) == 17:
                     if not has_count:
                         subcols = [
                             "SNP ID", "Chr", "Phenotype", "p-value",
                             "ID", "Comment", "Name", "Distance", "SNP position",
+                            "ID", "Comment", "Name", "Distance",
                             "Distance", "Name", "Comment", "ID",
                         ]
                     else:
                         subcols = [
                             "SNP ID", "Chr", "Count", "Phenotype",
                             "ID", "Comment", "Name", "Distance", "SNP position",
+                            "ID", "Comment", "Name", "Distance",
                             "Distance", "Name", "Comment", "ID",
                         ]
-                    top_cols = ["", "", "", ""] + ["Upstream gene"] * 4 + [""] + ["Downstream gene"] * 4
+                    top_cols = (
+                        ["", "", "", ""]
+                        + ["Upstream gene"] * 4
+                        + [""]
+                        + ["Overlapping gene"] * 4
+                        + ["Downstream gene"] * 4
+                    )
                     values.columns = pd.MultiIndex.from_arrays([top_cols, subcols])
-                elif len(values.columns) == 14:
-                    top_cols = ["", "", "", "", ""] + ["Upstream gene"] * 4 + [""] + ["Downstream gene"] * 4
+                elif len(values.columns) == 18:
+                    top_cols = (
+                        ["", "", "", "", ""]
+                        + ["Upstream gene"] * 4
+                        + [""]
+                        + ["Overlapping gene"] * 4
+                        + ["Downstream gene"] * 4
+                    )
                     subcols = [
                         "SNP ID", "Chr", "Count", "Phenotype", "p-value",
                         "ID", "Comment", "Name", "Distance", "SNP position",
+                        "ID", "Comment", "Name", "Distance",
                         "Distance", "Name", "Comment", "ID",
                     ]
                     values.columns = pd.MultiIndex.from_arrays([top_cols, subcols])
@@ -654,11 +767,14 @@ class Summary:
             df = pd.read_csv(name, header=1)
             l1: list[Any] = []
             l2: list[Any] = []
+            l3: list[Any] = []
             if "ID" in df.columns:
                 l1 = df["ID"].dropna().to_list()
             if "ID.1" in df.columns:
                 l2 = df["ID.1"].dropna().to_list()
-            counts = Counter(list(set(l1 + l2)))
+            if "ID.2" in df.columns:
+                l3 = df["ID.2"].dropna().to_list()
+            counts = Counter(list(set(l1 + l2 + l3)))
             sorted_counts = dict(sorted(counts.items(), key=lambda item: item[1], reverse=True))
             df2 = pd.DataFrame([list(sorted_counts.keys()), list(sorted_counts.values())]).T
             df2.columns = pd.Index(["ID", "occurrence"])

@@ -90,6 +90,22 @@ def benjamini_hochberg(pvalues: Any) -> np.ndarray:
     return result
 
 
+def compute_lambda_gc(pvalues: Any) -> float | None:
+    """Compute genomic inflation factor (lambda_GC) from 1-df chi-square medians."""
+    p = np.asarray(pvalues, dtype=float)
+    valid = p[np.isfinite(p) & (p > 0.0) & (p <= 1.0)]
+    if valid.size == 0:
+        return None
+    from scipy.stats import chi2
+
+    clipped = np.clip(valid, np.finfo(float).tiny, 1.0)
+    chi2_vals = chi2.isf(clipped, df=1)
+    median_expected = float(chi2.ppf(0.5, df=1))
+    if median_expected <= 0.0:
+        return None
+    return float(np.median(chi2_vals) / median_expected)
+
+
 def _adjust_plot_texts(texts: list[Any], x_vals: Any, y_vals: Any, **kwargs: Any) -> None:
     """Call adjust_text safely across adjustText 0.7 and >=0.8 APIs."""
     if not texts:
@@ -163,6 +179,8 @@ def manh_plot(
     colors: list[str] | None = None,
     refSNP: str | bool = False,
     correction: str = "bonferroni",
+    suggestive: float | None = None,
+    plot_format: str = "png",
 ) -> int:
     """Create Manhattan plot from formatted GEMMA results and return significant SNP count."""
     if colors is None:
@@ -202,7 +220,12 @@ def manh_plot(
         ax.set_xticks(x_labels_pos)
         ax.set_xticklabels(x_labels)
         ax.set_xlim((0, len(data)))
-        ax.set_ylim((0.0, float(data["-log10(p_value)"].max()) + 1.0))
+        max_logp = float(data["-log10(p_value)"].max())
+        sugg_y: float | None = None
+        if suggestive is not None and suggestive > 0:
+            sugg_y = float(-np.log10(suggestive)) if suggestive < 1.0 else float(suggestive)
+            max_logp = max(max_logp, sugg_y)
+        ax.set_ylim((0.0, max_logp + 1.0))
         ax.set_xlabel("Chromosome", fontsize=fontsize, fontweight="bold")
         ax.set_title("Manhattan plot", fontsize=fontsize)
         ax.set_ylabel(f"-log10({pcol})", fontsize=fontsize, fontweight="bold")
@@ -239,6 +262,9 @@ def manh_plot(
                 )
         else:
             thresh = 0.0
+
+        if sugg_y is not None and sugg_y > 0:
+            plt.axhline(y=sugg_y, color="#777777", linestyle="--", linewidth=fontsize6)
 
         if refSNP and thresh > 0:
             sig_rows = data[data["-log10(p_value)"] >= thresh]
@@ -284,12 +310,13 @@ def manh_plot(
 
         file_path = os.path.join(path, "manhattan")
         make_dir(file_path)
-        plt.savefig(os.path.join(file_path, f"{pcol}_manh_{prefix}.png"))
+        out_name = f"{pcol}_manh_{prefix}.{plot_format}"
+        plt.savefig(os.path.join(file_path, out_name))
         plt.close()
         timer_end = time.perf_counter()
         timer_total = round(timer_end - timer, 2)
         Log.print_log(
-            f'Manhattan plot saved as "{pcol}_manh_{prefix}.png" in {file_path} (Duration: {runtime_format(timer_total)})'
+            f'Manhattan plot saved as "{out_name}" in {file_path} (Duration: {runtime_format(timer_total)})'
         )
 
     if dir_temp is not None:
@@ -304,8 +331,16 @@ def manh_plot(
     return n
 
 
-def qq_plot(df: pd.DataFrame, pcol: str, prefix: str, path: str, Log: Any) -> None:
-    """Create QQ-plot from association DataFrame and save to disk."""
+def qq_plot(
+    df: pd.DataFrame,
+    pcol: str,
+    prefix: str,
+    path: str,
+    Log: Any,
+    plot_format: str = "png",
+    dir_temp: str | None = None,
+) -> float | None:
+    """Create QQ-plot from association DataFrame, annotate lambda_GC, and return lambda_GC."""
     Log.print_log("Creating QQ-plot..")
     df = df.copy()
     df[pcol] = pd.to_numeric(df[pcol], errors="coerce")
@@ -316,7 +351,9 @@ def qq_plot(df: pd.DataFrame, pcol: str, prefix: str, path: str, Log: Any) -> No
     df = df[df["-log10(p_value)"].notna()]
     if df.empty:
         Log.print_log("GEMMA couldn't calculate any meaningful values!")
-        return
+        return None
+
+    lam = compute_lambda_gc(df[pcol])
 
     timer = time.perf_counter()
     a = np.sort(df["-log10(p_value)"].to_numpy(dtype=float))[::-1]
@@ -337,17 +374,41 @@ def qq_plot(df: pd.DataFrame, pcol: str, prefix: str, path: str, Log: Any) -> No
     ax.set_ylabel("Observed  " r"$-log_{10}(p)$", fontsize=fontsize, fontweight="bold")
     plt.xticks(fontsize=fontsize2, fontweight="bold")
     plt.yticks(fontsize=fontsize2, fontweight="bold")
+    if lam is not None:
+        ax.text(
+            0.03,
+            0.95,
+            rf"$\lambda_{{GC}} = {lam:.3f}$",
+            transform=ax.transAxes,
+            fontsize=fontsize2,
+            fontweight="bold",
+            verticalalignment="top",
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="#cccccc", alpha=0.85),
+        )
+        Log.print_log(f"Genomic inflation factor (lambda_GC): {lam:.4f}")
+        if os.path.isdir(path):
+            with open(os.path.join(path, f"Summary_{prefix}.txt"), "a") as file:
+                file.write(f"Genomic inflation factor (lambda_GC): {lam:.4f}\n")
 
     file_path = os.path.join(path, "QQ")
     make_dir(file_path)
-    plt.savefig(os.path.join(file_path, f"{pcol}_qq_{prefix}.png"))
+    out_name = f"{pcol}_qq_{prefix}.{plot_format}"
+    plt.savefig(os.path.join(file_path, out_name))
     plt.close(fig)
     timer_end = time.perf_counter()
     timer_total = round(timer_end - timer, 2)
-    Log.print_log(f'QQ-plot saved as "{pcol}_qq_{prefix}.png" in {file_path} (Duration: {runtime_format(timer_total)})')
+    Log.print_log(f'QQ-plot saved as "{out_name}" in {file_path} (Duration: {runtime_format(timer_total)})')
+    return lam
 
 
-def bslmm_diagnostics(df: pd.DataFrame, a: Any, prefix: str, path: str, Log: Any) -> None:
+def bslmm_diagnostics(
+    df: pd.DataFrame,
+    a: Any,
+    prefix: str,
+    path: str,
+    Log: Any,
+    plot_format: str = "png",
+) -> None:
     """Save trace and distribution diagnostic plots for BSLMM hyperparameters."""
     Log.print_log("Plotting traces and distributions of hyperparameters..")
     make_dir(os.path.join(path, "diagnostics"))
@@ -376,6 +437,6 @@ def bslmm_diagnostics(df: pd.DataFrame, a: Any, prefix: str, path: str, Log: Any
             sns.kdeplot(df[i], ax=dens, warn_singular=False)
         except Exception:
             pass
-        plt.savefig(os.path.join(path, "diagnostics", f"{prefix}_{i}_hyperparameter.png"))
+        plt.savefig(os.path.join(path, "diagnostics", f"{prefix}_{i}_hyperparameter.{plot_format}"))
         plt.close()
         Log.print_log(f'Plot of {i} saved in {os.path.join(path, "diagnostics")}')

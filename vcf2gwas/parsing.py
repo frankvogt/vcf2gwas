@@ -155,6 +155,62 @@ def getArgs(argv=None):
         help="optional PLINK2 --split-par build code (e.g. b37, b38, hg19, hg38) for human chrX pseudoautosomal regions"
     )
     parser.add_argument(
+        "--geno-pca", metavar="<int>", type=int, default=None,
+        help="extract <int> genotype principal components from the VCF as covariates (can be combined with -cf <file.csv>)"
+    )
+    parser.add_argument(
+        "--geno", metavar="<float>", type=float, default=None,
+        help="maximum per-variant missingness rate in [0.0, 1.0] passed to plink2 --geno"
+    )
+    parser.add_argument(
+        "--mind", metavar="<float>", type=float, default=None,
+        help="maximum per-sample missingness rate in [0.0, 1.0] passed to plink2 --mind"
+    )
+    parser.add_argument(
+        "--hwe", metavar="<float>", type=float, default=None,
+        help="Hardy-Weinberg equilibrium exact test p-value threshold in (0.0, 1.0] passed to plink2 --hwe"
+    )
+    parser.add_argument(
+        "--suggestive", metavar="<float>", type=float, default=None,
+        help="draw suggestive threshold line on Manhattan plots (p-value < 1 or -log10(p) >= 1)"
+    )
+    parser.add_argument(
+        "--clump", action="store_true", default=False,
+        help="perform LD clumping via plink --clump on association results"
+    )
+    parser.add_argument(
+        "--clump-p1", metavar="<float>", type=float, default=1e-4,
+        help="index SNP p-value threshold for LD clumping (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--clump-r2", metavar="<float>", type=float, default=0.5,
+        help="LD r^2 threshold for clumping (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--clump-kb", metavar="<int>", type=int, default=250,
+        help="physical window (kb) for LD clumping (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--engine", metavar="<backend>", type=str, choices=["gemma", "plink2", "regenie"], default="gemma",
+        help="GWAS association engine backend: 'gemma' (default), 'plink2', or 'regenie'"
+    )
+    parser.add_argument(
+        "--binary", action="store_true", default=False,
+        help="treat phenotype as binary case-control trait (logistic/Firth regression in plink2/regenie)"
+    )
+    parser.add_argument(
+        "--plot-format", metavar="<fmt>", type=str, choices=["png", "pdf", "svg"], default="png",
+        help="output image format for generated plots: 'png' (default), 'pdf', or 'svg'"
+    )
+    parser.add_argument(
+        "--html-report", action="store_true", default=False,
+        help="generate a self-contained interactive HTML summary report"
+    )
+    parser.add_argument(
+        "--resume", action="store_true", default=False,
+        help="resume from cached stage artifacts in Output/.vcf2gwas_cache/"
+    )
+    parser.add_argument(
         "-w", "--burn", metavar="<int>", type=int, default=100000,
         help="specify burn-in steps when using BSLMM model \ndefault: %(default)s"
     )
@@ -372,3 +428,45 @@ class Parser:
 
     def set_out_dir(self):
         return self.args.output
+
+    def set_geno_pca(self):
+        return self.args.geno_pca
+
+    def set_geno_missing(self):
+        return self.args.geno
+
+    def set_mind(self):
+        return self.args.mind
+
+    def set_hwe(self):
+        return self.args.hwe
+
+    def set_suggestive(self):
+        return self.args.suggestive
+
+    def set_clump(self):
+        return self.args.clump
+
+    def set_clump_p1(self):
+        return self.args.clump_p1
+
+    def set_clump_r2(self):
+        return self.args.clump_r2
+
+    def set_clump_kb(self):
+        return self.args.clump_kb
+
+    def set_engine(self):
+        return self.args.engine
+
+    def set_binary(self):
+        return self.args.binary
+
+    def set_plot_format(self):
+        return self.args.plot_format
+
+    def set_html_report(self):
+        return self.args.html_report
+
+    def set_resume(self):
+        return self.args.resume

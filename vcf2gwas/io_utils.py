@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import os
 import shutil
 import subprocess
@@ -337,6 +338,47 @@ class Processing:
         return name
 
     @staticmethod
+    def merge_covar_and_pca(
+        covar_csv_path: str,
+        pca_csv_path: str,
+        out_csv_path: str,
+        selected_covar_cols: Sequence[int] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Merge a covariate CSV with genotype PCs on overlapping sample IDs."""
+        covar_df = Processing.load_pheno(covar_csv_path)
+        pca_df = Processing.load_pheno(pca_csv_path)
+        covar_df.index = covar_df.index.astype(str).str.strip()
+        pca_df.index = pca_df.index.astype(str).str.strip()
+
+        if selected_covar_cols is not None:
+            covar_sub = covar_df.iloc[:, [c - 1 for c in selected_covar_cols]].copy()
+        else:
+            covar_sub = covar_df.copy()
+
+        existing = set(covar_sub.columns.astype(str))
+        renamed_cols: list[str] = []
+        for col in pca_df.columns:
+            col_name = str(col)
+            if col_name in existing:
+                candidate = f"geno_{col_name}"
+                while candidate in existing:
+                    candidate = f"{candidate}_pca"
+                col_name = candidate
+            existing.add(col_name)
+            renamed_cols.append(col_name)
+        pca_clean = pca_df.copy()
+        pca_clean.columns = pd.Index(renamed_cols)
+
+        merged = covar_sub.join(pca_clean, how="inner")
+        if merged.empty:
+            raise ValueError(
+                "No overlapping samples between covariate file and genotype PCA results"
+            )
+        os.makedirs(os.path.dirname(out_csv_path) or ".", exist_ok=True)
+        merged.to_csv(out_csv_path, na_rep="NA")
+        return out_csv_path, [str(c) for c in merged.columns.tolist()]
+
+    @staticmethod
     def pca_analysis(subset2: str, pca: float, memory: int, threads: int, chrom: int) -> None:
         """Perform LD pruning and PCA via plink without polluting CWD."""
         fam = pd.read_csv(f"{subset2}.fam", index_col=0, header=None, sep=r"\s+")
@@ -556,6 +598,56 @@ class Converter:
         return chr_list, chr_num
 
     @staticmethod
+    def count_variants_vcf(vcf_path: str) -> int | None:
+        """Count variants in a real VCF/VCF.GZ file, or return None for mock placeholders."""
+        if not os.path.isfile(vcf_path):
+            return None
+        with open(vcf_path, "rb") as fh:
+            magic = fh.read(2)
+        is_gzip = magic == b"\x1f\x8b"
+        is_plain_vcf = magic.startswith(b"#")
+        if not is_gzip and not is_plain_vcf:
+            return None
+
+        if os.path.isfile(f"{vcf_path}.csi") or os.path.isfile(f"{vcf_path}.tbi"):
+            try:
+                proc = subprocess.run(
+                    ["bcftools", "index", "-n", vcf_path],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode == 0 and proc.stdout.strip().isdigit():
+                    return int(proc.stdout.strip())
+            except Exception:
+                pass
+
+        opener = gzip.open if is_gzip else open
+        try:
+            count = 0
+            with opener(vcf_path, "rt", errors="replace") as txt_fh:
+                for line in txt_fh:
+                    if line and not line.startswith("#"):
+                        count += 1
+            return count
+        except Exception:
+            return None
+
+    @staticmethod
+    def count_plink_bed(prefix: str) -> tuple[int | None, int | None]:
+        """Return (n_variants, n_samples) from PLINK .bim and .fam files if present."""
+        bim_path = f"{prefix}.bim"
+        fam_path = f"{prefix}.fam"
+        n_vars: int | None = None
+        n_samples: int | None = None
+        if os.path.isfile(bim_path):
+            with open(bim_path) as fh:
+                n_vars = sum(1 for line in fh if line.strip())
+        if os.path.isfile(fam_path):
+            with open(fam_path) as fh:
+                n_samples = sum(1 for line in fh if line.strip())
+        return n_vars, n_samples
+
+    @staticmethod
     def filter_snps(min_af: float, subset: str, subset2: str, chr: str | None) -> None:
         """Filter biallelic SNPs above minimum minor allele frequency via bcftools."""
         cmd = ["bcftools", "view"]
@@ -573,8 +665,18 @@ class Converter:
         list1: Sequence[str],
         sex_file: str | None = None,
         split_par: str | None = None,
+        geno: float | None = None,
+        mind: float | None = None,
+        hwe: float | None = None,
     ) -> None:
         """Convert VCF file to PLINK BED files via plink2."""
+        if geno is not None and not (0.0 <= geno <= 1.0):
+            raise ValueError(f"--geno missingness threshold must be between 0.0 and 1.0 (got {geno})")
+        if mind is not None and not (0.0 <= mind <= 1.0):
+            raise ValueError(f"--mind missingness threshold must be between 0.0 and 1.0 (got {mind})")
+        if hwe is not None and not (0.0 < hwe <= 1.0):
+            raise ValueError(f"--hwe p-value threshold must be in (0.0, 1.0] (got {hwe})")
+
         cmd = [
             "plink2",
             "--vcf",
@@ -583,7 +685,7 @@ class Converter:
             "--out",
             subset2,
             "--mind",
-            "1",
+            str(mind) if mind is not None else "1",
             "--set-missing-var-ids",
             "@:#$r,$a",
             "--allow-extra-chr",
@@ -593,6 +695,10 @@ class Converter:
             "--threads",
             str(threads),
         ]
+        if geno is not None:
+            cmd.extend(["--geno", str(geno)])
+        if hwe is not None:
+            cmd.extend(["--hwe", str(hwe)])
         if chrom > 24:
             cmd.extend(["--chr-set", str(min(chrom, 95))])
         if sex_file:

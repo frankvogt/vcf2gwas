@@ -9,12 +9,16 @@ import pytest
 def test_cli_version_and_help():
     res_ver = subprocess.run([sys.executable, "-m", "vcf2gwas", "--version"], capture_output=True, text=True)
     assert res_ver.returncode == 0
-    assert "0.10.0" in res_ver.stdout
+    assert "0.11.0" in res_ver.stdout
 
     res_help = subprocess.run([sys.executable, "-m", "vcf2gwas", "--help"], capture_output=True, text=True)
     assert res_help.returncode == 0
     assert "--correction" in res_help.stdout
     assert "--sex-file" in res_help.stdout
+    assert "--engine" in res_help.stdout
+    assert "--geno-pca" in res_help.stdout
+    assert "--html-report" in res_help.stdout
+    assert "--resume" in res_help.stdout
 
 
 def test_import_utils_has_no_cli_side_effect():

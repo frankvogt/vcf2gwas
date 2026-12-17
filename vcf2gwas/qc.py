@@ -19,7 +19,7 @@ class QC:
     """Genotype and phenotype quality control plotting helpers."""
 
     @staticmethod
-    def pheno_QC(df: pd.DataFrame, X: Sequence[int], folder: str) -> None:
+    def pheno_QC(df: pd.DataFrame, X: Sequence[int], folder: str, plot_format: str = "png") -> None:
         fs = get_font_sizes()
         for x in X:
             x_name = df.columns[x - 1]
@@ -31,7 +31,7 @@ class QC:
             plt.xlabel(str(x_name), fontsize=fs["fontsize"], fontweight="bold")
             plt.yticks(fontsize=fs["fontsize2"], fontweight="bold")
             plt.ylabel("Count", fontsize=fs["fontsize"], fontweight="bold")
-            plt.savefig(os.path.join(folder, f"Distribution_{x_name}.png"))
+            plt.savefig(os.path.join(folder, f"Distribution_{x_name}.{plot_format}"))
             plt.close()
 
     @staticmethod
@@ -41,6 +41,7 @@ class QC:
         outname: str,
         qc_dir: str,
         title: str | None = None,
+        plot_format: str = "png",
     ) -> None:
         pos_arr = np.asarray(pos)
         if pos_arr.size == 0:
@@ -66,7 +67,7 @@ class QC:
 
         plt.xlabel("Chromosome position (bp)", fontsize=fs["fontsize"], fontweight="bold")
         plt.ylabel("Variant density (bp$^{-1}$)", fontsize=fs["fontsize"], fontweight="bold")
-        plt.savefig(os.path.join(qc_dir, f"{outname}.png"))
+        plt.savefig(os.path.join(qc_dir, f"{outname}.{plot_format}"))
         plt.close()
 
     @staticmethod
@@ -76,6 +77,7 @@ class QC:
         outname: str,
         qc_dir: str,
         bins: int = 30,
+        plot_format: str = "png",
     ) -> None:
         if f == "DP":
             bins = 50
@@ -98,7 +100,7 @@ class QC:
         plt.xlabel(f, fontsize=fs["fontsize"], fontweight="bold")
         plt.ylabel("No. variants", fontsize=fs["fontsize"], fontweight="bold")
         plt.title(f"Variant {f} distribution", fontsize=fs["fontsize"])
-        plt.savefig(os.path.join(qc_dir, f"{outname}.png"))
+        plt.savefig(os.path.join(qc_dir, f"{outname}.{plot_format}"))
         plt.close()
 
     @staticmethod
@@ -123,7 +125,14 @@ class QC:
         return [tag for tag in candidates if tag in found]
 
     @staticmethod
-    def geno_QC(vcf: str, dir_name: str, qc_dir: str, chr: Iterable[str], Log: Any) -> None:
+    def geno_QC(
+        vcf: str,
+        dir_name: str,
+        qc_dir: str,
+        chr: Iterable[str],
+        Log: Any,
+        plot_format: str = "png",
+    ) -> None:
         available_tags = QC._detect_vcf_info_fields(vcf, candidates=("DP", "MQ", "QD"))
         fmt = "%POS" + "".join(f"\t%INFO/{tag}" for tag in available_tags) + "\n"
 
@@ -157,9 +166,11 @@ class QC:
                             pass
 
             pos = np.asarray(pos_list, dtype=np.int64)
-            QC.plot_windowed_variant_density(pos, 100000, f"VD_{chrom_name}", chr_dir, title="Raw variant density")
+            QC.plot_windowed_variant_density(
+                pos, 100000, f"VD_{chrom_name}", chr_dir, title="Raw variant density", plot_format=plot_format
+            )
 
             for val in available_tags:
                 arr = np.asarray(tag_lists[val], dtype=float)
                 if arr.size > 0:
-                    QC.plot_variant_hist(arr, val, f"{val}_{chrom_name}", chr_dir)
+                    QC.plot_variant_hist(arr, val, f"{val}_{chrom_name}", chr_dir, plot_format=plot_format)

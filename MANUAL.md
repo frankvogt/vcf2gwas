@@ -10,9 +10,10 @@ To obtain example files for running *vcf2gwas*, run:
 vcf2gwas -v test
 ```
 
-Besides testing the installation, this will copy the example VCF file `example.vcf.gz` and phenotype file `example.csv` to your current working directory.  
+Besides testing the installation, this will copy the bundled example input files (including `example.vcf.gz`, `example.csv`, `example_quant.csv`, `example_covar.csv`, `example_sex.txt`, `example_genes.gtf.gz`, and `example_chrx.vcf.gz`) to an `input/` folder in your current working directory.  
 The VCF file `example.vcf.gz` contains pre-filtered SNP information of about 60 accessions of *A. thaliana* from the [1001 Genomes](https://1001genomes.org/accessions.html) project.  
-The phenotype file `example.csv` is made up of the `avrRpm1` phenotype from the [AraPheno](https://arapheno.1001genomes.org/phenotype/17/) database for the same accessions.
+The phenotype file `example.csv` is made up of the `avrRpm1` phenotype from the [AraPheno](https://arapheno.1001genomes.org/phenotype/17/) database for the same accessions.  
+For copy-pasteable CLI and Python API test commands demonstrating all models, backends (`gemma`, `plink2`, `regenie`), QC filters, covariates + genotype PCs, GTF annotation, LD clumping, HTML reports, and `--resume` checkpointing on these example files, see [tests/CLI_TEST_COMMANDS.md](https://github.com/frankvogt/vcf2gwas/blob/main/tests/CLI_TEST_COMMANDS.md).
 
 ## Contents
 
@@ -36,6 +37,9 @@ The phenotype file `example.csv` is made up of the `avrRpm1` phenotype from the 
     * [Filter out SNPs](#filter-out-snps)
     * [Change manhattan plot](#change-manhattan-plot)
     * [Change font size in all plots](#change-font-size-in-all-plots)
+    * [GWAS backends (PLINK2 & REGENIE)](#gwas-backends-plink2--regenie)
+    * [LD clumping](#ld-clumping)
+    * [Interactive HTML report & checkpointing (--resume)](#interactive-html-report--checkpointing---resume)
     * [Keep temporary files](#keep-temporary-files)
 * [Output](#output)
     * [Quality Control](#quality-control)
@@ -157,19 +161,24 @@ These functions are taken from the [ecopy](https://ecopy.readthedocs.io/en/lates
 
 ### Adding covariates
 
-GEMMA supports adding covariates to the linear model and the linear mixed model analysis.  
-To extract principal components from the `VCF` file for subsequent use as covariates in the analysis, use `-cf/--cfile` and `-c/--covar` with the 'PCA' argument and the amount of PCs desired for the analysis, respectively:
+Covariates are supported with GEMMA's linear model (`-lm`) and linear mixed model (`-lmm`), as well as with `--engine plink2` and `--engine regenie`.  
+To extract principal components from the `VCF` file for subsequent use as covariates, use `--geno-pca <int>` (or legacy `-cf PCA -c <int>`):
 
 ```
-vcf2gwas -v [filename] -pf [filename] -p [num1] -cf PCA -c 2 -lmm
+vcf2gwas -v [filename] -pf [filename] -p [num1] --geno-pca 2 -lmm
 ```
 
-Now, 2 principal components will be extracted from the `VCF` file and used for the linear mixed model analysis.  
+You can also **combine** an external covariate `.csv` file with genotype PCs in a single run:
+
+```
+vcf2gwas -v [filename] -pf [filename] -p [num1] -cf [covar.csv] -c 1 --geno-pca 3 -lmm
+```
+
+This merges the selected covariates from `covar.csv` with 3 genotype PCs (`PC1`–`PC3`) on overlapping samples (saving the merged covariate file in `Files/`).  
 
 To use principal components or UMAP embeddings of the phenotypic data as covariates for the analysis, see [Using dimensionality reduction of phenotypes for analysis](#using-dimensionality-reduction-of-phenotypes-for-analysis).  
 
-Alternatively, a covariate file formatted in the same way as the phenotype file can be added manually.
-Selecting covariates from a covariate file follows the same scheme as selecting phenotypes by using `-cf/--cfile` and `-c/--covar`:
+To supply only an external covariate `.csv` file formatted in the same way as the phenotype file, use `-cf/--cfile` and `-c/--covar`:
 
 ```
 vcf2gwas -v [filename] -pf [filename] -p [num1] -cf [filename] -c 1 -lmm
@@ -206,10 +215,10 @@ Below are all supported species, their abbreviations as well as the used referen
 |Grape|VV|vitis vinifera|12X.51|[link](http://ftp.ensemblgenomes.org/pub/plants/release-51/gff3/vitis_vinifera/)|
 |Maize|ZM|zea mays|Zm-B73-REFERENCE-NAM-5.0.51|[link](http://ftp.ensemblgenomes.org/pub/plants/release-51/gff3/zea_mays/)|
 
-Futhermore, *vcf2gwas* supports adding a 'gene-file' (either a GFF3 formatted `.gff` or comma-separated `.csv` file) containing the position as well as additional information of genes to the analysis by using the `-gf/--genefile` option:
+Furthermore, *vcf2gwas* supports adding custom gene files in GFF3 (`.gff`, `.gff3`), GTF (`.gtf`), or comma-separated `.csv` format—including gzip-compressed `.gz` files—using the `-gf/--genefile` option:
 
 ```
-vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -gf [filename]
+vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -gf [filename.gtf.gz]
 ```
 
 One can also add multiple 'gene-files' or use the built-in files in combination with 'gene-files' to efficiently compare the results of the analysis with different subsets of genes.
@@ -223,9 +232,9 @@ If the file is in the `.csv` format, the file needs at least three columns conta
 *vcf2gwas* recognizes chromosomes in the following formats (here the first chromosome): `Chr1`, `chr1`, `1`.  
 If the chromosomes in the `VCF` file are of a different format, it is necessary that the chromosome information in the gene file is formatted in the same way, otherwise *vcf2gwas* won't recognize the information correctly.  
 
-*vcf2gwas* will summarize the n best SNPs (specified with `-ts/--topsnp`) of every analyzed phenotype and compare them to the genes in the file by calculating the distance between each SNP and gene upstream as well as downstream. These results can be filtered by saving only those SNPs with a distance to a gene lower than a specific threshold (set with `-gt/--genethresh`).  
+*vcf2gwas* will summarize the n best SNPs (specified with `-ts/--topsnp`) of every analyzed phenotype and compare them to the genes in the file, reporting any **overlapping gene** containing the SNP (`start <= pos <= stop`, `Distance = 0`) as well as the closest upstream and downstream genes within `-gt/--genethresh`.  
 
-**Note**: Since for each SNP only the gene with the closest start/end upstream and downstream is shown, this feature only serves to give a hint of possibly associated genes. Closer inspection by the user is strongly recommended.
+**Note**: Since for each SNP only the overlapping gene and closest upstream/downstream genes are shown, this feature serves as an initial candidate screen and closer inspection is recommended.
 
 ### Adding a relatedness matrix
 
@@ -350,18 +359,32 @@ vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -KC 0.8
 
 ### Filter out SNPs
 
-By default, *vcf2gwas* will filter out SNPs with a minor allele frequency > 0.01. To change this threshold use the `-q/--minaf` option:
+By default, *vcf2gwas* will filter out SNPs with a minor allele frequency <= 0.01 via `bcftools`. Additional variant and sample QC filters can be applied during `plink2 --make-bed` conversion:
+
+* `-q` / `--minaf <float>`: Minimum minor allele frequency (default: `0.01`).
+* `--geno <float>`: Maximum per-variant missingness rate in `[0.0, 1.0]`.
+* `--mind <float>`: Maximum per-sample missingness rate in `[0.0, 1.0]`.
+* `--hwe <float>`: Hardy-Weinberg equilibrium exact test p-value threshold in `(0.0, 1.0]`.
 
 ```
-vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -q 0.02
+vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -q 0.05 --geno 0.1 --mind 0.1 --hwe 1e-6
 ```
+
+Exact variant and sample counts before and after filtering are logged automatically, and an informative error is raised if zero variants or samples remain.
 
 If your VCF includes sex chromosomes (`chrX`/`chrY`) and `plink2` requests sex information, supply a PLINK2 sex file via `--sex-file <filename>` (and optionally `--split-par b38` for human pseudoautosomal regions), or restrict to autosomes with `-chr`.
 
 ### Change manhattan plot
 
-The manhattan plot which will be produced from the GEMMA output, features by default a significant value line. By default, the significance level is determined by Bonferroni-correcting the standard significance level of 0.05 with the amount of SNPs used by GEMMA in the analysis. Alternatively, Benjamini-Hochberg FDR correction can be selected via `-cm fdr` (`--correction fdr`). All SNPs above that line will be labeled.  
-To change the threshold line manually, use the `-sv/--sigval` option.
+The manhattan plot produced from association results features by default a significance threshold line (Bonferroni-corrected $\alpha = 0.05$ across analyzed SNPs). Alternatively, Benjamini-Hochberg FDR correction can be selected via `-cm fdr` (`--correction fdr`), which also appends a `p_adj` column to `best_p-values/*.csv` and `sig_SNPs_*.csv`. QQ plots are automatically annotated with the genomic inflation factor ($\lambda_{\text{GC}}$).
+
+An optional dashed suggestive threshold line can be added via `--suggestive` (accepting either a p-value `< 1`, e.g. `1e-5`, or $-\log_{10}(p)$ `>= 1`), and plot output formats can be switched between `png` (default), `pdf`, and `svg` via `--plot-format`:
+
+```
+vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -cm fdr --suggestive 1e-5 --plot-format svg
+```
+
+To change the significance threshold line manually, use the `-sv/--sigval` option:
 
 ```
 vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -sv 7
@@ -396,6 +419,41 @@ vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -fs 20
 
 The font sizes of the plots will now be changed from the default value of 26 pt to 20 pt.
 
+### GWAS backends (PLINK2 & REGENIE)
+
+In addition to the default GEMMA backend (`--engine gemma`), *vcf2gwas* supports pluggable GWAS backends that normalize their outputs into the same downstream post-processing, plotting, gene-annotation, LD-clumping, and HTML-reporting pipeline:
+
+* **PLINK2 (`--engine plink2`):** Runs `plink2 --glm` for fast covariate/PC-adjusted linear regression on quantitative traits, or logistic/Firth regression (`firth-fallback`) on binary case-control traits when `--binary` is set (or when `0`/`1` binary phenotypes are auto-detected):
+
+```
+vcf2gwas -v [filename] -pf [filename] -p 1 --engine plink2 --binary --geno-pca 3 --html-report
+```
+
+* **REGENIE (`--engine regenie`):** Runs two-step whole-genome regression (`regenie --step 1` and `--step 2`, adding `--bt --firth --approx` for binary traits) for large/biobank-scale cohorts. Requires `regenie` installed on `PATH` (e.g., `conda install -c conda-forge -c bioconda regenie`):
+
+```
+vcf2gwas -v [filename] -pf [filename] -p 1 --engine regenie -cf [covar.csv] -ac --geno-pca 2 --html-report
+```
+
+### LD clumping
+
+To collapse correlated association peaks into independent lead SNPs, enable `plink --clump` post-processing with `--clump` (configurable via `--clump-p1`, `--clump-r2`, and `--clump-kb`):
+
+```
+vcf2gwas -v [filename] -pf [filename] -p 1 -lmm --clump --clump-p1 1e-4 --clump-r2 0.5 --clump-kb 250
+```
+
+Clumped lead-SNP tables are written to `clumping/*_clumped.csv` inside each phenotype's output folder and included in `--html-report`.
+
+### Interactive HTML report & checkpointing (--resume)
+
+* **HTML report (`--html-report`):** Generates a self-contained, offline interactive report (`report_*.html`) inside `Summary/` displaying run metadata, genomic inflation ($\lambda_{\text{GC}}$) badges, embedded Manhattan/QQ plots, a searchable/sortable SNP table with CSV export, and any LD-clumped lead SNPs.
+* **Stage checkpointing (`--resume`):** Caches completed VCF filtering, genotype PCA, PLINK BED conversion, and GEMMA relatedness matrix stages under `Output/.vcf2gwas_cache/` keyed by file metadata and filter parameters. Re-running with `--resume` reuses matching cached stages automatically:
+
+```
+vcf2gwas -v [filename] -pf [filename] -p 1 -lmm --geno-pca 2 -cm fdr --html-report --resume
+```
+
 ### Keep temporary files
 
 During the analysis, various temporary files like subsetted and filtered VCF and `.csv` files are produced. By default they are removed once they are no longer needed but if one wants to retain these files, employ the `-r/--retain` option:
@@ -427,7 +485,7 @@ QQ-plot comparing the expected and observed probability distributions:
 
 ### Summaries
 
-Amongst other things, *vcf2gwas* will sort the SNPs of every analyzed phenotype, save the specified amount of top SNPs for each phenotype, summarize these SNPs of all phenotypes to check if certain SNPs occur more than once and optionally compare these SNPs to the genes supplied by the gene file. Below is the [output](https://github.com/frankvogt/vcf2gwas/blob/main/files/compared_summarized_top_SNPs_complete_example.csv) shown of such a gene comparison when supplying a [gene file](https://github.com/frankvogt/vcf2gwas/blob/main/files/NLR.csv) containing information about NLR genes in *A. thaliana*:
+Amongst other things, *vcf2gwas* sorts the SNPs of every analyzed phenotype, records the genomic inflation factor ($\lambda_{\text{GC}}$) in logs, QQ plots, and `Summary_*.txt`, appends `p_adj` under `-cm fdr`, optionally runs LD clumping (`clumping/*_clumped.csv`), and compares top/significant SNPs against gene annotations (reporting **Overlapping gene** at `Distance = 0` alongside **Upstream gene** and **Downstream gene**). When `--html-report` is enabled, a self-contained interactive `report_*.html` summarizes plots and top hits in one file. Below is an example [output](https://github.com/frankvogt/vcf2gwas/blob/main/files/compared_summarized_top_SNPs_complete_example.csv) of a gene comparison when supplying a [gene file](https://github.com/frankvogt/vcf2gwas/blob/main/files/NLR.csv) containing information about NLR genes in *A. thaliana*:
 
 ||||Upstream gene|Upstream gene|Upstream gene|Upstream gene||Downstream gene|Downstream gene|Downstream gene|Downstream gene|
 |---|---|---|---|---|---|---|---|---|---|---|---|
