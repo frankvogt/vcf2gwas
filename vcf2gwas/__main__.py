@@ -30,24 +30,40 @@ from vcf2gwas.config import GwasConfig
 from vcf2gwas.install import main as installer
 from vcf2gwas.parsing import Parser, set_version_number
 from vcf2gwas.pipeline import run_gwas
+from vcf2gwas.validation import validate_config
 
 argvals = None
 
 
 def main(timestamp: str, argvals: list[str] | None = argvals) -> int:
     version = set_version_number()
-    print(f"\nvcf2gwas v{version} \n")
-    print("Initialising..\n")
-
     raw_argv = list(sys.argv[1:]) if argvals is None else list(argvals)
     P = Parser(argvals)
 
+    quiet = bool(P.set_quiet())
+    if not quiet:
+        print(f"\nvcf2gwas v{version} \n")
+        print("Initialising..\n")
+
     geno = P.set_geno()
-    if geno == "test":
-        installer()
-        vcf = os.path.join("input", "example.vcf.gz")
-        pheno = os.path.join("input", "example.csv")
+    if P.set_example() or geno == "test":
+        out_dir = P.set_out_dir()
+        if out_dir == os.getcwd() and not quiet:
+            installer()
+            input_base = "input"
+        else:
+            input_base = installer(target_dir=out_dir, quiet=quiet)
+        vcf = os.path.join(input_base, "example.vcf.gz")
+        pheno = os.path.join(input_base, "example.csv")
         test_argv = ["--timestamp", timestamp, "-v", vcf, "-pf", pheno, "-p", "1", "-lm"]
+        if out_dir != os.getcwd():
+            test_argv.extend(["-o", out_dir])
+        if P.set_dry_run():
+            test_argv.append("--dry-run")
+        if P.set_verbose():
+            test_argv.append("--verbose")
+        if quiet:
+            test_argv.append("--quiet")
         P = Parser(test_argv)
         raw_argv = test_argv
 
@@ -61,6 +77,12 @@ def main(timestamp: str, argvals: list[str] | None = argvals) -> int:
         )
 
     config = GwasConfig.from_namespace(P.args, timestamp=timestamp, raw_argv=raw_argv)
+    if config.dry_run:
+        report = validate_config(config)
+        if not config.quiet:
+            print(report.format_report())
+        return 0 if report.ok else 1
+
     run_gwas(config)
     return 0
 

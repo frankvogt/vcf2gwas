@@ -414,8 +414,9 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
     log_path = get_log_path(path, timestamp2)
     result = WorkerResult(pheno_file=pheno_file)
 
-    with Logger(pc_prefix, log_path) as Log:
+    with Logger(pc_prefix, log_path, quiet=config.quiet, verbose=config.verbose) as Log:
         Log.print_log(f"\nBeginning with analysis of {pheno_file}\n")
+        Log.debug_log(f"Worker started: engine={engine_name}, threads={config.threads}, memory={config.memory}")
 
         snp_file2 = config.vcf
         snp_file = os.path.split(snp_file2)[1]
@@ -453,7 +454,7 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
         Log.print_log("Checking and adjusting files..")
 
         snp_prefix = snp_file.removesuffix(".vcf.gz")
-        chrom, _chrom_list = Converter.set_chrom(snp_file2)
+        chrom, _chrom_list = Converter.set_chrom(snp_file2, switch=not config.quiet)
         subset_name = f"sub{pc_prefix}_{snp_prefix}"
         subset_temp_1 = subset_name
         folder = f"files{pc_prefix}_{snp_prefix}"
@@ -595,7 +596,10 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
 
         if pca is not None:
             Log.print_log("Performing principal component analysis..")
-            Processing.pca_analysis(subset2, pca, config.memory, config.threads, chrom)
+            if config.quiet:
+                Processing.pca_analysis(subset2, pca, config.memory, config.threads, chrom, quiet=True)
+            else:
+                Processing.pca_analysis(subset2, pca, config.memory, config.threads, chrom)
             Log.print_log("Principal component analysis successfully completed\n")
 
         Log.print_log("Adding phenotypes/covariates to .fam file\n")
@@ -1042,11 +1046,14 @@ def run_gwas(config: GwasConfig) -> GwasResult:
         all_clump_files: list[str] = []
         html_report_path: str | None = None
 
-        with Logger(pc_prefix, path) as Log:
+        with Logger(pc_prefix, path, quiet=config.quiet, verbose=config.verbose) as Log:
             Log.just_log(f"\nvcf2gwas v{version} \n")
             Log.just_log("Initialising..\n")
             Log.print_log(f"Start time: {timestamp_human}\n")
             Log.print_log("Parsing arguments..")
+            Log.debug_log(
+                f"Resolved config: engine={engine_name}, resume={config.resume}, plot_format={config.plot_format}, html_report={config.html_report}"
+            )
 
             gene_file_in = config.genefile
             species: list[str] = []

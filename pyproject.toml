@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vcf2gwas"
-version = "0.11.0"
-description = "Python API and CLI for comprehensive GWAS analysis using GEMMA"
+version = "1.0.0"
+description = "Python API and CLI for comprehensive GWAS analysis using GEMMA, PLINK2, and REGENIE"
 readme = "README.md"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -13,7 +13,7 @@ authors = [{ name = "Frank Vogt" }]
 keywords = ["vcf2gwas", "gwas", "gemma", "plink", "bcftools", "bioinformatics", "genomics"]
 requires-python = ">=3.10,<3.14"
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -32,6 +32,7 @@ dependencies = [
     "psutil>=5.9",
     "adjustText>=0.8",
     "umap-learn>=0.5.6",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
@@ -54,7 +55,7 @@ vcf2gwas = "vcf2gwas.__main__:run_main"
 include = ["vcf2gwas*"]
 
 [tool.setuptools.package-data]
-vcf2gwas = ["*.yml", "input/example*", "GFF_files/GFF*", "README.*", "LIC*"]
+vcf2gwas = ["*.yml", "input/example*", "GFF_files/GFF*", "LIC*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

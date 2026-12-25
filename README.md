@@ -95,11 +95,13 @@ pip install --no-deps --no-build-isolation .
 ```
 
 Everything is ready for analysis now.  
-Optionally, to test the installation and copy the example files to your current working directory, run:
+Optionally, to test the installation and copy the bundled example datasets to an `input/` folder, run:
 
 ```
-vcf2gwas -v test
+vcf2gwas --example
 ```
+
+*(The legacy alias `vcf2gwas -v test` also continues to work.)*
 
 Once the analysis is completed, the environment can be deactivated:
 
@@ -200,24 +202,28 @@ docker run -v /path/to/current-working-directory/:/vcf2gwas/ ghcr.io/frankvogt/v
 
 ### Python API
 
-As of `v0.10.0` (expanded in `v0.11.0`), *vcf2gwas* can also be called programmatically in Python via `GwasConfig`, `GwasResult`, and `run_gwas`:
+As of `v0.10.0` (expanded in `v0.11.0` and `v1.0.0`), *vcf2gwas* can also be called programmatically in Python via `GwasConfig`, `validate_config`, `run_gwas`, and `GwasResult`:
 
 ```python
-from vcf2gwas import GwasConfig, run_gwas
+from vcf2gwas import GwasConfig, run_gwas, validate_config
 
-result = run_gwas(
-    GwasConfig(
-        vcf="example.vcf.gz",
-        pfile=["example.csv"],
-        pheno=["1"],
-        lmm=1,
-        geno_pca=2,
-        correction="fdr",
-        suggestive=1e-5,
-        html_report=True,
-        output=".",
-    )
+cfg = GwasConfig(
+    vcf="example.vcf.gz",
+    pfile=["example.csv"],
+    pheno=["1"],
+    lmm=1,
+    geno_pca=2,
+    correction="fdr",
+    suggestive=1e-5,
+    html_report=True,
+    output=".",
 )
+# Or load from TOML / JSON / YAML: cfg = GwasConfig.from_file("config.toml")
+report = validate_config(cfg)
+if not report.ok:
+    raise RuntimeError(report.format_report())
+
+result = run_gwas(cfg)
 print(result.snp_total, result.snp_sig, result.lambda_gc, result.html_report)
 ```
 
@@ -228,7 +234,19 @@ For a collection of ready-to-run test commands covering GEMMA, PLINK2, REGENIE, 
 ### Available Options:
 #### File affiliated options: 
 * `-v` / `--vcf` <filename>  
-Specify genotype `.vcf` or `.vcf.gz` file (required).
+Specify genotype `.vcf` or `.vcf.gz` file (required unless `--config` specifies `vcf` or `--example` is used).
+
+* `--config` <filename>  
+Load pipeline configuration options from a `.toml`, `.json`, or `.yaml`/`.yml` file (CLI flags override config values).
+
+* `--dry-run`  
+Validate external binaries, input files, sample ID overlap, phenotype variance/binary coding, and chromosome naming before running GWAS.
+
+* `--example`  
+Copy the bundled example input files to `input/` and run the built-in example workflow (alias for `-v test`).
+
+* `--verbose` / `--quiet`  
+`--verbose` prints `[DEBUG]` diagnostic details; `--quiet` suppresses routine console output while still writing full log files. (Note: `-q` remains `--minaf`.)
 
 * `-pf` / `--pfile` <filename>  
 Specify phenotype file.
@@ -451,7 +469,7 @@ e.g. subsetted and filtered VCF and .csv files
 ### Output
 
 *vcf2gwas* will create an output folder with a hierarchical structure consisting of multiple folders containing plots, summaries, GEMMA output files, log files and so on, depending on the selected options.  
-Below are the QQ-plot and manhattan-plot that are produced when running the test command mentioned in [Installation](#installation):  
+Below are the QQ-plot and manhattan-plot that are produced when running the test command mentioned in [Installation via conda](#installation-via-conda):  
 <!--[Manhattan-plot](https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_manh.png), [QQ-plot](https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_qq.png)  -->
 <img src="https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_manh.png" alt="Manhattan-plot" width="50%"/><img src="https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_qq.png" alt="QQ-plot" width="50%"/>  
 The exemplary directory and file structure of the output folder after running a linear mixed model analysis on a single phenotype is shown below:

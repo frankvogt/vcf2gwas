@@ -17,7 +17,7 @@ from vcf2gwas.utils import Converter, Lin_models, Post_analysis, QC
 
 
 def test_public_api_and_shim_imports_no_side_effects():
-    assert __version__ == "0.11.0"
+    assert __version__ == "1.0.0"
     assert GwasConfig is not None
     assert GwasResult is not None
     assert callable(run_gwas)

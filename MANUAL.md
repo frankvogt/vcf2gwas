@@ -7,8 +7,10 @@ This manual is meant to clarify the most important options and possibilities whe
 To obtain example files for running *vcf2gwas*, run:
 
 ```
-vcf2gwas -v test
+vcf2gwas --example
 ```
+
+*(Or with the `-o` flag to choose a target directory: `vcf2gwas --example -o my_run`; the legacy alias `vcf2gwas -v test` is also supported.)*
 
 Besides testing the installation, this will copy the bundled example input files (including `example.vcf.gz`, `example.csv`, `example_quant.csv`, `example_covar.csv`, `example_sex.txt`, `example_genes.gtf.gz`, and `example_chrx.vcf.gz`) to an `input/` folder in your current working directory.  
 The VCF file `example.vcf.gz` contains pre-filtered SNP information of about 60 accessions of *A. thaliana* from the [1001 Genomes](https://1001genomes.org/accessions.html) project.  
@@ -40,11 +42,15 @@ For copy-pasteable CLI and Python API test commands demonstrating all models, ba
     * [GWAS backends (PLINK2 & REGENIE)](#gwas-backends-plink2--regenie)
     * [LD clumping](#ld-clumping)
     * [Interactive HTML report & checkpointing (--resume)](#interactive-html-report--checkpointing---resume)
+    * [Configuration files (--config)](#configuration-files---config)
+    * [Pre-flight validation (--dry-run) & verbosity](#pre-flight-validation---dry-run--verbosity)
     * [Keep temporary files](#keep-temporary-files)
+* [Python API Quickstart](#python-api-quickstart)
 * [Output](#output)
     * [Quality Control](#quality-control)
     * [Plots](#plots)
     * [Summaries](#summaries)
+* [Troubleshooting & FAQ](#troubleshooting--faq)
 
 ## GEMMA models
 
@@ -454,12 +460,65 @@ Clumped lead-SNP tables are written to `clumping/*_clumped.csv` inside each phen
 vcf2gwas -v [filename] -pf [filename] -p 1 -lmm --geno-pca 2 -cm fdr --html-report --resume
 ```
 
+### Configuration files (--config)
+
+Instead of passing long CLI commands, you can store options in a `.toml`, `.json`, or `.yaml`/`.yml` file and override individual settings on the command line:
+
+```toml
+# config.toml
+[vcf2gwas]
+vcf = "input/example.vcf.gz"
+pfile = ["input/example.csv"]
+pheno = ["1"]
+lmm = 1
+geno_pca = 2
+genefile = ["AT"]
+correction = "fdr"
+suggestive = 1e-5
+html_report = true
+resume = true
+output = "results"
+```
+
+```
+vcf2gwas --config config.toml
+vcf2gwas --config config.toml --threads 4 --dry-run
+```
+
+*(Note: on Python 3.10, `.toml` files require `tomli`, which is declared in package dependencies; Python 3.11+ uses stdlib `tomllib`.)*
+
+### Pre-flight validation (--dry-run) & verbosity
+
+* **Dry-run (`--dry-run`):** Checks required external tools on `PATH`, verifies all input files, checks VCF–phenotype–covariate sample ID overlap, inspects phenotype variance and binary coding, and confirms chromosome naming compatibility (`chr1` vs `1`) without running GWAS:
+
+```
+vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -gf [genes.gtf.gz] --dry-run
+```
+
+* **Verbosity (`--verbose` / `--quiet`):** Use `--verbose` to display `[DEBUG]` diagnostics or `--quiet` to silence routine stdout while still saving complete log files to disk.
+
 ### Keep temporary files
 
 During the analysis, various temporary files like subsetted and filtered VCF and `.csv` files are produced. By default they are removed once they are no longer needed but if one wants to retain these files, employ the `-r/--retain` option:
 
 ```
 vcf2gwas -v [filename] -pf [filename] -p 1 -lmm -r
+```
+
+## Python API Quickstart
+
+`vcf2gwas` can be embedded directly in Python workflows using typed dataclasses and in-process execution:
+
+```python
+from vcf2gwas import GwasConfig, run_gwas, validate_config
+
+cfg = GwasConfig.from_file("config.toml", threads=4)
+report = validate_config(cfg)
+print(report.format_report())
+
+if report.ok:
+    res = run_gwas(cfg)
+    print(f"SNPs: {res.snp_total}, Significant: {res.snp_sig}, lambda_GC: {res.lambda_gc}")
 ```
 
 ## Output
@@ -505,4 +564,19 @@ Amongst other things, *vcf2gwas* sorts the SNPs of every analyzed phenotype, rec
 |1:11273854|1|avrRpm|||||11273854|14598|RAC1|Disease resistance protein (TIR-NBS-LRR class) family|AT1G31540.2|
 |1:11273813|1|avrRpm|||||11273813|14639|RAC1|Disease resistance protein (TIR-NBS-LRR class) family|AT1G31540.2|
 |3:2165688|3|avrRpm|||||2165688|60264|RPM1|NB-ARC domain-containing disease resistance protein|AT3G07040.1|
+
+## Troubleshooting & FAQ
+
+* **Chromosome naming mismatch (`chr1` vs `1`) with `-chr` or `-gf`:**  
+  Ensure `-chr` values exactly match the `CHROM` column in your VCF (`bcftools query -f '%CHROM\n' your.vcf.gz | sort -u`). Run `vcf2gwas ... --dry-run` first to catch VCF vs gene-file naming mismatches before computation.
+* **No SNPs remaining after filtering (`-q/--minaf`, `--geno`, `--hwe`):**  
+  Small or sparse VCFs can drop to 0 biallelic variants under strict `--minaf`, `--geno`, or `--hwe` filters. Check the logged before/after variant counts and relax `-q` (e.g., `-q 0.01`) or missingness thresholds.
+* **Zero or very few overlapping sample IDs:**  
+  Sample IDs in column 1 of phenotype/covariate CSVs must match the sample headers in the VCF (`bcftools query -l your.vcf.gz`). Watch out for trailing whitespace or mismatched prefixes. `--dry-run` reports the exact overlap count upfront.
+* **Sex chromosome errors in PLINK2 (`chrX`/`chrY`):**  
+  If `plink2 --make-bed` reports missing sex information, supply sample sex metadata via `--sex-file <file>` (and `--split-par hg38` for human data) or filter to autosomes with `-chr`.
+* **GEMMA GSL / fitting errors on constant or extreme-scale phenotypes:**  
+  Constant (zero-variance) traits cannot be fit; traits spanning extreme orders of magnitude (`> 1e6` or `< 1e-6`) can cause GSL domain errors in GEMMA. Normalize first with `-t standardize` (or validate upfront with `--dry-run`).
+* **Binary case-control traits:**  
+  GEMMA treats phenotypes linearly. For case-control phenotypes, use `--engine plink2 --binary` (logistic/Firth regression) or `--engine regenie --binary`. `0`/`1` traits automatically pass `--1` to PLINK2.
 

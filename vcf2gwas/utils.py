@@ -8,6 +8,7 @@ import subprocess
 
 from vcf2gwas.annotation import Summary
 from vcf2gwas.checkpoint import CheckpointManager
+from vcf2gwas.config import load_config_dict
 from vcf2gwas.dimred import label_point, pca_calc, pheno_transformation, umap_calc
 from vcf2gwas.engines import GemmaEngine, Plink2Engine, RegenieEngine, get_engine
 from vcf2gwas.gemma import Gemma
@@ -61,6 +62,7 @@ from vcf2gwas.postprocess import Bslmm, Lin_models, Post_analysis
 from vcf2gwas.qc import QC
 from vcf2gwas.report import generate_html_report
 from vcf2gwas.subprocess_utils import _run_subprocess, check_external_tools
+from vcf2gwas.validation import ValidationCheck, ValidationReport, validate_config
 
 __all__ = [
     "Bslmm",
@@ -77,6 +79,8 @@ __all__ = [
     "RegenieEngine",
     "Starter",
     "Summary",
+    "ValidationCheck",
+    "ValidationReport",
     "_adjust_plot_texts",
     "_run_subprocess",
     "benjamini_hochberg",
@@ -104,6 +108,7 @@ __all__ = [
     "get_log_path",
     "label_point",
     "listtostring",
+    "load_config_dict",
     "make_dir",
     "manh_plot",
     "move_log",
@@ -124,4 +129,5 @@ __all__ = [
     "set_pc_prefix",
     "subprocess",
     "umap_calc",
+    "validate_config",
 ]

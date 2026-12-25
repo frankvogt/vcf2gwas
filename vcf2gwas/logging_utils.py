@@ -104,11 +104,19 @@ def _join_list(items: Any, sep: str = " ") -> str:
 class Logger:
     """Isolated file and console logger for vcf2gwas runs."""
 
-    def __init__(self, pc_prefix: str, out_dir: str) -> None:
+    def __init__(
+        self,
+        pc_prefix: str,
+        out_dir: str,
+        quiet: bool = False,
+        verbose: bool = False,
+    ) -> None:
         os.makedirs(out_dir, exist_ok=True)
+        self.quiet = quiet
+        self.verbose = verbose
         self.log_file = os.path.join(out_dir, f"vcf2gwas{pc_prefix}.log.txt")
         self.logger = logging.getLogger(f"vcf2gwas.{pc_prefix}.{id(self)}")
-        self.logger.setLevel(logging.INFO)
+        self.logger.setLevel(logging.DEBUG if verbose else logging.INFO)
         self.logger.propagate = False
         for handler in list(self.logger.handlers):
             self.logger.removeHandler(handler)
@@ -133,9 +141,17 @@ class Logger:
         self.close()
 
     def print_log(self, text: Any) -> None:
-        """Print text to both log file and stdout."""
-        print(text)
+        """Print text to stdout (unless quiet) and write to log file."""
+        if not self.quiet:
+            print(text)
         self.logger.info(text)
+
+    def debug_log(self, text: Any) -> None:
+        """Log diagnostic message; print to stdout only when verbose=True and not quiet."""
+        msg = f"[DEBUG] {text}"
+        if self.verbose and not self.quiet:
+            print(msg)
+        self.logger.debug(msg)
 
     def just_log(self, text: Any) -> None:
         """Write text to log file only."""

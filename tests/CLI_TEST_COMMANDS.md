@@ -20,13 +20,13 @@ MPLBACKEND=Agg pytest -v
 ```
 Runs static checks and all unit/API tests, plus `test_end_to_end_example_lmm_fdr` automatically when `bcftools`, `plink`, `plink2`, and `gemma` are on `PATH`.
 
-**Built-in installation smoke test (`-v test`):**
+**Built-in installation smoke test (`--example` and legacy `-v test`):**
 ```bash
-mkdir -p /tmp/vcf2gwas-tests/builtin_test && cd /tmp/vcf2gwas-tests/builtin_test
-vcf2gwas -v test
-cd -
+mkdir -p /tmp/vcf2gwas-tests/builtin_test
+vcf2gwas --example -o /tmp/vcf2gwas-tests/builtin_test
+ls -la /tmp/vcf2gwas-tests/builtin_test
 ```
-Copies bundled example input files and runs a default GEMMA linear model (`-lm 1`) on `example.vcf.gz` / `example.csv`.
+Copies bundled example input files into `/tmp/vcf2gwas-tests/builtin_test/input/` (without leaving legacy `README.pdf` or `LICENSE` clutter in the directory) and runs a default GEMMA linear model (`-lm 1`) on `example.vcf.gz` / `example.csv`. (`vcf2gwas -v test` remains supported as a backward-compatible alias.)
 
 ---
 
@@ -310,11 +310,66 @@ Confirm the second run logs `Resumed ... from checkpoint cache` for VCF filterin
 
 ---
 
-## 10. Programmatic Python API Smoke Test
+## 10. Configuration Files (`--config`), Pre-Flight Validation (`--dry-run`) & Verbosity (`--verbose`, `--quiet`)
+
+### 10.1 Pre-flight validation (`--dry-run`)
+```bash
+# Passing pre-flight check (exits 0 with Result: READY)
+vcf2gwas \
+  -v vcf2gwas/input/example_chrx.vcf.gz \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  -cf vcf2gwas/input/example_covar.csv -ac \
+  --sex-file vcf2gwas/input/example_sex.txt \
+  -gf vcf2gwas/input/example_genes.gtf.gz \
+  -lmm --dry-run
+
+# Failing pre-flight check on mismatched chromosome name (exits 1 before running GWAS)
+vcf2gwas \
+  -v vcf2gwas/input/example_chrx.vcf.gz \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  -chr chr99 -lm --dry-run
+```
+Validates required external binaries, input files, VCF–phenotype–covariate sample ID overlap, trait variance/binary coding, and chromosome naming (`chr1` vs `1`) without invoking downstream stages.
+
+### 10.2 TOML config (`--config`) with CLI overrides & `--verbose` / `--quiet`
+```bash
+cat <<'EOF' > /tmp/vcf2gwas-tests/run_config.toml
+[vcf2gwas]
+vcf = "vcf2gwas/input/example_chrx.vcf.gz"
+pfile = ["vcf2gwas/input/example_quant.csv"]
+pheno = ["trait_q1"]
+cfile = "vcf2gwas/input/example_covar.csv"
+allcovariates = true
+sex-file = "vcf2gwas/input/example_sex.txt"
+geno-pca = 2
+lmm = 1
+correction = "fdr"
+suggestive = 1e-4
+genefile = ["vcf2gwas/input/example_genes.gtf.gz"]
+html-report = true
+noqc = true
+output = "/tmp/vcf2gwas-tests/from_config"
+EOF
+
+# Validate config upfront
+vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml --dry-run
+
+# Override phenotype list (-p) and enable [DEBUG] diagnostic logging (--verbose)
+vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml -p trait_q2 --verbose
+
+# Silence routine console output (--quiet) while writing full logs to disk
+vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml -p trait_q2 --quiet -o /tmp/vcf2gwas-tests/from_config_quiet
+```
+
+---
+
+## 11. Programmatic Python API Smoke Test
 
 ```bash
 python -c '
-from vcf2gwas import GwasConfig, run_gwas
+import json, tempfile
+from pathlib import Path
+from vcf2gwas import GwasConfig, run_gwas, validate_config
 
 cfg = GwasConfig(
     vcf="vcf2gwas/input/example_chrx.vcf.gz",
@@ -336,12 +391,23 @@ cfg = GwasConfig(
     noqc=True,
     output="/tmp/vcf2gwas-tests/python_api",
 )
+report = validate_config(cfg)
+print(report.format_report())
+assert report.ok, report.errors
+
 res = run_gwas(cfg)
 print("Engine:", res.engine)
 print("SNPs:", res.snp_total, "Sig:", res.snp_sig)
 print("Lambda_GC:", res.lambda_gc)
 print("Clump files:", res.clump_files)
 print("HTML report:", res.html_report)
+
+# Also verify GwasConfig.from_file round-trip with overrides
+with tempfile.TemporaryDirectory() as td:
+    cfg_path = Path(td) / "api_run.json"
+    cfg_path.write_text(json.dumps({"vcf": cfg.vcf, "pfile": cfg.pfile, "pheno": ["trait_q1"], "lmm": 1}))
+    loaded = GwasConfig.from_file(str(cfg_path), pheno=["trait_q2"], dry_run=True)
+    assert loaded.pheno == ["trait_q2"] and validate_config(loaded).ok
 '
 ```
-Tests the typed in-process `GwasConfig` / `run_gwas` / `GwasResult` Python API end to end without invoking the CLI.
+Tests pre-flight validation (`validate_config`), `GwasConfig.from_file(...)`, and the typed in-process `run_gwas` / `GwasResult` Python API end to end without invoking the CLI.

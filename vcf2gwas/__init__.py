@@ -1,12 +1,21 @@
-"""vcf2gwas: Python API and CLI for comprehensive GWAS analysis using GEMMA."""
+"""vcf2gwas: Python API and CLI for comprehensive GWAS analysis."""
 
 from __future__ import annotations
 
-__version__ = "0.11.0"
+__version__ = "1.0.0"
 
 from vcf2gwas.config import GwasConfig, GwasResult
+from vcf2gwas.validation import ValidationCheck, ValidationReport, validate_config
 
-__all__ = ["GwasConfig", "GwasResult", "__version__", "run_gwas"]
+__all__ = [
+    "GwasConfig",
+    "GwasResult",
+    "ValidationCheck",
+    "ValidationReport",
+    "__version__",
+    "run_gwas",
+    "validate_config",
+]
 
 
 def run_gwas(config: GwasConfig) -> GwasResult:

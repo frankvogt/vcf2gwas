@@ -379,14 +379,22 @@ class Processing:
         return out_csv_path, [str(c) for c in merged.columns.tolist()]
 
     @staticmethod
-    def pca_analysis(subset2: str, pca: float, memory: int, threads: int, chrom: int) -> None:
+    def pca_analysis(
+        subset2: str,
+        pca: float,
+        memory: int,
+        threads: int,
+        chrom: int,
+        quiet: bool = False,
+    ) -> None:
         """Perform LD pruning and PCA via plink without polluting CWD."""
         fam = pd.read_csv(f"{subset2}.fam", index_col=0, header=None, sep=r"\s+")
         n = fam.shape[0]
         del fam
 
         for i in range(5):
-            print(f"\nPruning iteration {i}..")
+            if not quiet:
+                print(f"\nPruning iteration {i}..")
             p1 = subprocess.run(
                 [
                     "plink",
@@ -407,7 +415,9 @@ class Processing:
                     str(threads),
                     "--chr-set",
                     str(chrom),
-                ]
+                ],
+                stdout=subprocess.DEVNULL if quiet else None,
+                stderr=subprocess.DEVNULL if quiet else None,
             )
             p1.check_returncode()
             p2 = subprocess.run(
@@ -429,11 +439,14 @@ class Processing:
                     str(threads),
                     "--chr-set",
                     str(chrom),
-                ]
+                ],
+                stdout=subprocess.DEVNULL if quiet else None,
+                stderr=subprocess.DEVNULL if quiet else None,
             )
             p2.check_returncode()
 
-        print("\nExtracting principal components..")
+        if not quiet:
+            print("\nExtracting principal components..")
         do_pca = subprocess.run(
             [
                 "plink",
@@ -534,11 +547,12 @@ class Converter:
         return f"{snp_file}.gz"
 
     @staticmethod
-    def index_vcf(snp_file: str) -> None:
+    def index_vcf(snp_file: str, quiet: bool = False) -> None:
         """Index (and sort if needed) a compressed VCF file."""
         process = subprocess.run(["bcftools", "index", "-f", snp_file])
         if process.returncode != 0:
-            print("VCF unsorted \nSorting..")
+            if not quiet:
+                print("VCF unsorted \nSorting..")
             proc_sort = subprocess.run(["bcftools", "sort", snp_file, "-Oz", "-o", snp_file])
             proc_sort.check_returncode()
             proc_idx = subprocess.run(["bcftools", "index", "-f", snp_file])

@@ -57,6 +57,10 @@ def getArgs(argv=None):
     """Description:
     Sets up Argument Parser and returns input arguments"""
 
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=str, default=None)
+    pre_args, _ = pre_parser.parse_known_args(argv)
+
     parser = argparse.ArgumentParser(formatter_class=argparse.RawTextHelpFormatter, description='Command-line interface for vcf2gwas.\n \nExample usage: vcf2gwas -v <VCF file> -pf <phenotype file> -ap -lmm', epilog="For a detailed description of all options, please refer to the manual.")
     version = set_version_number()
 
@@ -65,10 +69,30 @@ def getArgs(argv=None):
         '--version', action='version', version=f'%(prog)s Version {version}'
     )
     parser.add_argument(
+        '--config', metavar="<filename>", type=str, default=None,
+        help="load pipeline options from a .toml, .json, or .yaml configuration file (CLI flags override config values)"
+    )
+    parser.add_argument(
+        '--example', action='store_true', default=False,
+        help="copy bundled example input files and run the built-in example workflow (alias for '-v test')"
+    )
+    parser.add_argument(
+        '--dry-run', action='store_true', default=False,
+        help="validate binaries, input files, sample overlap, phenotypes, and chromosomes without running GWAS"
+    )
+    parser.add_argument(
+        '--verbose', action='store_true', default=False,
+        help="enable verbose diagnostic output"
+    )
+    parser.add_argument(
+        '--quiet', action='store_true', default=False,
+        help="suppress routine console output (full logs are still written to disk)"
+    )
+    parser.add_argument(
         '--timestamp', type=str
     )
     parser.add_argument(
-        "-v", "--vcf", metavar="<filename>", required=True, type=str, help="(required) Genotype .vcf or .vcf.gz filename"
+        "-v", "--vcf", metavar="<filename>", required=False, default=None, type=str, help="Genotype .vcf or .vcf.gz filename (required unless --config specifies 'vcf' or --example is used)"
     )
     parser.add_argument(
         "-pf", "--pfile", metavar="<filename>", action="append", type=str,
@@ -292,7 +316,28 @@ def getArgs(argv=None):
         help="keep all temporary intermediate files \ne.g. subsetted and filtered VCF and .csv files"
     )
 
-    return parser.parse_args(argv)
+    list_fields = {"pfile", "pheno", "covar", "genefile", "chromosome"}
+    config_lists: dict[str, list[str]] = {}
+    if pre_args.config:
+        from vcf2gwas.config import load_config_dict
+
+        cfg_defaults = load_config_dict(pre_args.config)
+        scalar_defaults = {}
+        for k, v in cfg_defaults.items():
+            if k in list_fields:
+                if v is not None:
+                    config_lists[k] = list(v)
+            elif k != "config_file":
+                scalar_defaults[k] = v
+        parser.set_defaults(**scalar_defaults)
+
+    args = parser.parse_args(argv)
+    for k, vals in config_lists.items():
+        if getattr(args, k, None) is None:
+            setattr(args, k, vals)
+    if not getattr(args, "example", False) and not getattr(args, "vcf", None):
+        parser.error("the following arguments are required: -v/--vcf (or pass --config <file> / --example)")
+    return args
 
 class Parser:
     """Description:
@@ -470,3 +515,18 @@ class Parser:
 
     def set_resume(self):
         return self.args.resume
+
+    def set_config(self):
+        return self.args.config
+
+    def set_dry_run(self):
+        return self.args.dry_run
+
+    def set_example(self):
+        return self.args.example
+
+    def set_verbose(self):
+        return self.args.verbose
+
+    def set_quiet(self):
+        return self.args.quiet

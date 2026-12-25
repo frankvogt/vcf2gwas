@@ -15,7 +15,7 @@ from vcf2gwas.parsing import (
 
 
 def test_version_matches_package():
-    assert __version__ == "0.11.0"
+    assert __version__ == "1.0.0"
     assert set_version_number() == __version__
 
 

@@ -1,11 +1,96 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from typing import Any
 
 from vcf2gwas.parsing import get_default_memory_mb, get_default_threads
+
+_LIST_FIELDS = {"pfile", "pheno", "covar", "genefile", "chromosome"}
+_KEY_ALIASES = {
+    "config": "config_file",
+    "pca": "PCA",
+    "umap": "UMAP",
+}
+
+
+def load_config_dict(path: str) -> dict[str, Any]:
+    """Load and validate a vcf2gwas configuration dictionary from TOML, JSON, or YAML."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Configuration file not found: {path}")
+
+    lower = path.lower()
+    raw: Any
+    if lower.endswith(".toml"):
+        if sys.version_info >= (3, 11):
+            import tomllib
+
+            toml_mod: Any = tomllib
+        else:
+            try:
+                import tomli
+
+                toml_mod = tomli
+            except ImportError as exc:
+                raise ImportError(
+                    "Reading .toml configuration files on Python <3.11 requires 'tomli' (`pip install tomli`)."
+                ) from exc
+        with open(path, "rb") as fh:
+            raw = toml_mod.load(fh)
+    elif lower.endswith(".json"):
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    elif lower.endswith((".yaml", ".yml")):
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ImportError(
+                "Reading YAML configuration files requires PyYAML (`pip install pyyaml`)."
+            ) from exc
+        with open(path, encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh)
+    else:
+        raise ValueError(
+            f"Unsupported configuration format for '{path}'. Use .toml, .json, or .yaml/.yml."
+        )
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Configuration file '{path}' must decode to a mapping/table.")
+
+    section = raw.get("vcf2gwas")
+    if isinstance(section, dict) and len(raw) == 1:
+        raw = section
+    elif isinstance(section, dict):
+        merged = {k: v for k, v in raw.items() if k != "vcf2gwas"}
+        merged.update(section)
+        raw = merged
+
+    valid_fields = {f.name for f in fields(GwasConfig)}
+    normalized: dict[str, Any] = {}
+    unknown: list[str] = []
+    for raw_key, val in raw.items():
+        key = str(raw_key).strip().replace("-", "_")
+        key = _KEY_ALIASES.get(key.lower(), key)
+        if key not in valid_fields:
+            unknown.append(str(raw_key))
+            continue
+        if key in _LIST_FIELDS and val is not None:
+            if isinstance(val, (list, tuple)):
+                normalized[key] = [str(item) for item in val]
+            else:
+                normalized[key] = [str(val)]
+        else:
+            normalized[key] = val
+
+    if unknown:
+        raise ValueError(
+            f"Unknown configuration key(s) in '{path}': {', '.join(sorted(unknown))}"
+        )
+    return normalized
 
 
 @dataclass
@@ -67,8 +152,26 @@ class GwasConfig:
     plot_format: str = "png"
     html_report: bool = False
     resume: bool = False
+    config_file: str | None = None
+    dry_run: bool = False
+    verbose: bool = False
+    quiet: bool = False
     timestamp: str | None = None
     command_str: str = ""
+
+    @classmethod
+    def from_file(cls, path: str, **overrides: Any) -> GwasConfig:
+        """Build a GwasConfig from a .toml, .json, or .yaml/.yml file with optional overrides."""
+        data = load_config_dict(path)
+        for key, val in overrides.items():
+            if val is not None:
+                data[key] = val
+        if not data.get("vcf"):
+            raise ValueError(f"Configuration file '{path}' must specify a 'vcf' input file.")
+        data["config_file"] = path
+        if not data.get("command_str"):
+            data["command_str"] = f"vcf2gwas --config {path}"
+        return cls(**data)
 
     @classmethod
     def from_namespace(
@@ -139,6 +242,10 @@ class GwasConfig:
             plot_format=args.plot_format,
             html_report=args.html_report,
             resume=args.resume,
+            config_file=getattr(args, "config", None),
+            dry_run=getattr(args, "dry_run", False),
+            verbose=getattr(args, "verbose", False),
+            quiet=getattr(args, "quiet", False),
             timestamp=ts,
             command_str=cmd_str,
         )

@@ -1,6 +1,3 @@
-import os
-import shutil
-
 """
 Copyright (C) 2021, Frank Vogt
 
@@ -20,16 +17,33 @@ You should have received a copy of the GNU General Public License
 along with vcf2gwas.  If not, see <https://www.gnu.org/licenses/>.
 """
 
-def main():
+from __future__ import annotations
 
-    print("Copying example input files to current working directory..")
+import importlib.resources as pkg_resources
+import os
+import shutil
+
+
+def main(target_dir: str | None = None, quiet: bool = False) -> str:
+    """Copy packaged example input datasets into `<target_dir or CWD>/input/`."""
+    dest_base = target_dir if target_dir is not None else os.getcwd()
+    dest_input = os.path.join(dest_base, "input")
+    if not quiet:
+        print(f"Copying example input files to {dest_input}..")
+    os.makedirs(dest_input, exist_ok=True)
+
     try:
-        os.mkdir("input")
-    except:
-        pass
-    path = os.path.join(os.path.dirname(__file__), 'input')
-    for file in os.listdir(path):
-        shutil.copy(os.path.join(path, file), os.path.join('input', file))
-    print("Copying README and LICENSE files..")
-    shutil.copy(os.path.join(os.path.dirname(__file__), 'README.pdf'), 'README.pdf')
-    shutil.copy(os.path.join(os.path.dirname(__file__), 'LICENSE'), 'LICENSE')
+        src_ref = pkg_resources.files("vcf2gwas").joinpath("input")
+        with pkg_resources.as_file(src_ref) as src_path:
+            for name in os.listdir(src_path):
+                full_src = os.path.join(src_path, name)
+                if os.path.isfile(full_src):
+                    shutil.copy2(full_src, os.path.join(dest_input, name))
+    except Exception:
+        fallback_dir = os.path.join(os.path.dirname(__file__), "input")
+        for name in os.listdir(fallback_dir):
+            full_src = os.path.join(fallback_dir, name)
+            if os.path.isfile(full_src):
+                shutil.copy2(full_src, os.path.join(dest_input, name))
+
+    return dest_input

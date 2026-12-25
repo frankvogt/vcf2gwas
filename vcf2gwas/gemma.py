@@ -43,9 +43,14 @@ class Gemma:
 
     @staticmethod
     def _run_gemma_cmd(command: Sequence[str], Log: Any) -> subprocess.CompletedProcess[str]:
-        process = subprocess.run(list(command), stderr=subprocess.PIPE, text=True)
+        quiet = bool(getattr(Log, "quiet", False))
+        run_kwargs: dict[str, Any] = {"stderr": subprocess.PIPE, "text": True}
+        if quiet:
+            run_kwargs["stdout"] = subprocess.DEVNULL
+        process = subprocess.run(list(command), **run_kwargs)
         if process.stderr:
-            print(process.stderr, file=sys.stderr, end="")
+            if not quiet or process.returncode != 0:
+                print(process.stderr, file=sys.stderr, end="")
             if process.returncode != 0:
                 Log.error_log(process.stderr.strip())
         return process
