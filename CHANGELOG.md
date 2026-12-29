@@ -2,6 +2,21 @@
 
 All notable changes to `vcf2gwas` are documented in this file.
 
+## [1.1.0] - 2026-12-25
+
+### Added
+- **Rank-based Inverse Normal Transformation (`-t int`)**: Blom's rank-based INT for skewed/non-normal quantitative phenotypes (handles negatives, ties, `NA`s, and constant columns).
+- **Direct PLINK1/PLINK2 input support (`--bfile`, `--pgen`)**: Run GWAS directly from `.bed/.bim/.fam` or `.pgen/.pvar/.psam` prefixes without a VCF file or `bcftools` (mutually exclusive with `-v/--vcf`, fully integrated with `--dry-run`, `--geno`/`--mind`/`--hwe`, `--geno-pca`, and `--resume`).
+- **GEMMA SNP heritability ($h^2$ / PVE)**: Parses `## pve estimate` and `## se(pve)` from GEMMA LMM/BSLMM logs into `GwasResult.heritability`, `Summary_*.txt`, logs, and the HTML report.
+- **Smart automatic LD clumping (`--clump-auto-min`, `--no-clump`)**: Automatically enables `plink --clump` when a phenotype has `>= 20` significant SNPs with at least one pair within `--clump-kb` (default `250 kb`). Disable with `--no-clump` or `--clump-auto-min 0`, or force with `--clump`.
+- **LocusZoom-style regional association plots (`--locus-plot`, `--locus-window`, `--locus-max`)**: Generates regional LD-colored ($r^2$ bins) Manhattan plots with lead SNP highlighting and staggered gene-track subplots (when `-gf` is supplied) in `png`, `pdf`, or `svg`.
+- **GWAS-SSF standardized summary statistics export (`--export-ssf`)**: Exports GWAS-Catalog-compatible `.ssf.tsv.gz` files and MD5-checksummed `-meta.yaml` sidecars for direct submission and meta-analysis.
+- **Bioconda-ready recipe**: Updated `conda.recipe/meta.yaml` (PyPI sdist URL, `run_exports`, `extra.recipe-maintainers`, DOI identifier).
+
+### Changed
+- **HTML report enabled by default (`--no-html-report` to disable)**: Upgraded `report_*.html` into a rich, offline, self-contained interactive report featuring provenance/command & run configuration, warning banner for failed phenotypes or genomic inflation, QC sample/variant attrition funnel, per-phenotype summary table ($\lambda_{\text{GC}}$ badges, $h^2 \pm \text{SE}$, top hit, loci count), tabbed plot explorer (Manhattan, QQ, LocusZoom, QC, BSLMM) with click-to-zoom lightbox, searchable/sortable gene-annotated SNP table with CSV download, clumped loci tables, candidate gene overview tables, and SSF export links. (`--html-report` remains supported to override `html_report = false` in config files.)
+- Updated package metadata to `1.1.0`.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added

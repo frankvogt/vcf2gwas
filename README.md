@@ -31,13 +31,13 @@ Performing a genome-wide association study (GWAS) on a dataset can be a laboriou
 *vcf2gwas* is a Python API and CLI wrapping GEMMA, PLINK/PLINK2, bcftools, and optionally REGENIE to perform GWAS directly from a VCF file with comprehensive post-analysis operations.  
 Some of the benefits of this pipeline include:
 
-* VCF file does not need to be converted or edited by the user
+* VCF file (or pre-converted PLINK1 `--bfile` / PLINK2 `--pgen` dataset) does not need to be edited by the user
 * Input files will be adjusted, QC-filtered (`--minaf`, `--geno`, `--mind`, `--hwe`, `--sex-file`, `--split-par`), and formatted automatically
 * Multiple GWAS backends supported: GEMMA (`-lm`, `-lmm`, `-bslmm`, `-gk`, `-eigen`), PLINK2 (`--engine plink2` linear and `--binary` logistic/Firth GLM), and optional REGENIE (`--engine regenie` quantitative and binary whole-genome regression)
-* Dimensionality reduction via PCA or UMAP on phenotypes, plus genotype PCs (`--geno-pca`) that can be combined with external covariate CSV files
+* Dimensionality reduction via PCA or UMAP on phenotypes, phenotype transformations including rank-based inverse normal transform (`-t int`), plus genotype PCs (`--geno-pca`) that can be combined with external covariate CSV files
 * Once the analysis has been executed, the results will be analyzed:
-    * Manhattan plots (with Bonferroni/FDR correction and optional `--suggestive` line), Q-Q plots annotated with genomic inflation factor ($\lambda_{\text{GC}}$), and BSLMM diagnostic plots in `png`, `pdf`, or `svg`
-    * Summaries of top/significant SNPs (with BH FDR `p_adj`), optional LD clumping (`--clump`), and self-contained interactive HTML reports (`--html-report`)
+    * Manhattan plots (with Bonferroni/FDR correction and optional `--suggestive` line), Q-Q plots annotated with genomic inflation factor ($\lambda_{\text{GC}}$), LocusZoom-style regional LD + gene-track plots (`--locus-plot`), and BSLMM diagnostic plots in `png`, `pdf`, or `svg`
+    * Summaries of top/significant SNPs (with BH FDR `p_adj`), GEMMA SNP heritability ($h^2 \pm \text{SE}$), smart automatic LD clumping (`--clump-auto-min`, `--no-clump`), GWAS-SSF export (`--export-ssf`), and default-on self-contained interactive HTML reports (`report_*.html`; disable with `--no-html-report`)
     * Fast vectorized gene annotation reporting overlapping (`Distance = 0`), upstream, and downstream genes from GFF3, GTF, CSV, or `.gz` files
 * Stage checkpointing (`--resume`) caches expensive VCF filtering, genotype PCA, PLINK BED, and kinship steps across re-runs
 * *vcf2gwas* analyzes multiple input files and phenotypes in parallel, saving significant time compared to manual GWAS workflows
@@ -85,6 +85,8 @@ Now, the *vcf2gwas* package can be installed:
 ```
 conda install vcf2gwas -c conda-forge -c bioconda -c fvogt257 
 ```
+
+*(Note: A Bioconda-ready recipe is available in [`conda.recipe/meta.yaml`](conda.recipe/meta.yaml). Once published on Bioconda, `-c fvogt257` will no longer be required.)*
 
 Alternatively, from a cloned repository using `environment.yml` (recommended for Python 3.10–3.13):
 
@@ -149,8 +151,11 @@ The items below will explain the required format of the input files, the basic u
 There are multiple files that can be provided as input for *vcf2gwas*, below you can find an overview over these files.  
 For more information about the example files provided with *vcf2gwas*, please refer to the [manual](https://github.com/frankvogt/vcf2gwas/blob/main/MANUAL.md).
 
-#### VCF file:
-A VCF file containing the SNP data of the individuals to be examined is required to run *vcf2gwas*. This file does not need to be altered in any way and can be in either `.vcf` or `.vcf.gz` format.
+#### Genotype file (VCF, PLINK1 `--bfile`, or PLINK2 `--pgen`):
+Provide exactly one genotype input source:
+* A VCF file (`.vcf` or `.vcf.gz`) via `-v` / `--vcf`, which does not need to be altered in any way.
+* A PLINK1 binary fileset prefix (`.bed`, `.bim`, `.fam`) via `--bfile` (skips `bcftools`).
+* A PLINK2 binary fileset prefix (`.pgen`, `.pvar`, `.psam`) via `--pgen` (skips `bcftools`).
 
 #### Phenotype file(s):
 One or multiple phenotype files can be used to provide the phenotype data for GEMMA. These files need to be in the comma separated `.csv` format.  
@@ -202,20 +207,21 @@ docker run -v /path/to/current-working-directory/:/vcf2gwas/ ghcr.io/frankvogt/v
 
 ### Python API
 
-As of `v0.10.0` (expanded in `v0.11.0` and `v1.0.0`), *vcf2gwas* can also be called programmatically in Python via `GwasConfig`, `validate_config`, `run_gwas`, and `GwasResult`:
+As of `v0.10.0` (expanded through `v1.1.0`), *vcf2gwas* can also be called programmatically in Python via `GwasConfig`, `validate_config`, `run_gwas`, and `GwasResult`:
 
 ```python
 from vcf2gwas import GwasConfig, run_gwas, validate_config
 
 cfg = GwasConfig(
-    vcf="example.vcf.gz",
+    vcf="example.vcf.gz",  # or bfile="cohort" / pgen="cohort_p2"
     pfile=["example.csv"],
     pheno=["1"],
     lmm=1,
     geno_pca=2,
     correction="fdr",
     suggestive=1e-5,
-    html_report=True,
+    locus_plot=True,
+    export_ssf=True,
     output=".",
 )
 # Or load from TOML / JSON / YAML: cfg = GwasConfig.from_file("config.toml")
@@ -224,7 +230,13 @@ if not report.ok:
     raise RuntimeError(report.format_report())
 
 result = run_gwas(cfg)
-print(result.snp_total, result.snp_sig, result.lambda_gc, result.html_report)
+print(
+    result.snp_total,
+    result.snp_sig,
+    result.lambda_gc,
+    result.heritability,
+    result.html_report,
+)
 ```
 
 The available options will be elucidated in the next section.  
@@ -234,7 +246,13 @@ For a collection of ready-to-run test commands covering GEMMA, PLINK2, REGENIE, 
 ### Available Options:
 #### File affiliated options: 
 * `-v` / `--vcf` <filename>  
-Specify genotype `.vcf` or `.vcf.gz` file (required unless `--config` specifies `vcf` or `--example` is used).
+Specify genotype `.vcf` or `.vcf.gz` file (mutually exclusive with `--bfile` and `--pgen`; required unless `--bfile`, `--pgen`, `--config`, or `--example` is used).
+
+* `--bfile` <prefix>  
+Specify a PLINK1 binary fileset prefix (`.bed`/`.bim`/`.fam`) directly instead of a VCF file (skips `bcftools`).
+
+* `--pgen` <prefix>  
+Specify a PLINK2 binary fileset prefix (`.pgen`/`.pvar`/`.psam`) directly instead of a VCF file (skips `bcftools`).
 
 * `--config` <filename>  
 Load pipeline configuration options from a `.toml`, `.json`, or `.yaml`/`.yml` file (CLI flags override config values).
@@ -381,9 +399,9 @@ Available metrics: euclidean, manhattan, braycurtis, cosine, hamming, jaccard, h
 
 * `-t` / `--transform` <str>  
 transform the input phenotype file  
-applies the selected metric across rows  
+applies the selected metric across rows (except `int`, which applies Blom's rank-based inverse normal transformation column-wise and handles negative values and `NA`s)  
 Default: wisconsin  
-Available metrics: total, max, normalize, range, standardize, hellinger, log, logp1, pa, wisconsin
+Available metrics: total, max, normalize, range, standardize, hellinger, log, logp1, pa, wisconsin, int
 
 * `-asc` / `--ascovariate`
 Use dimensionality reduction of phenotype file via UMAP or PCA as covariates  
@@ -429,14 +447,20 @@ GWAS association backend: `gemma` (default), `plink2` (`plink2 --glm` linear and
 * `--binary`  
 treat phenotype as a binary case-control trait (enables logistic/Firth regression in `plink2` and `--bt --firth --approx` in `regenie`; `0`/`1` traits are also auto-detected).
 
-* `--clump` / `--clump-p1` <float> / `--clump-r2` <float> / `--clump-kb` <int>  
-run optional `plink --clump` LD clumping on association outputs to identify independent lead SNPs (defaults: `p1=1e-4`, `r2=0.5`, `kb=250`).
+* `--clump` / `--no-clump` / `--clump-auto-min` <int> / `--clump-p1` <float> / `--clump-r2` <float> / `--clump-kb` <int>  
+run `plink --clump` LD clumping on association outputs to identify independent lead SNPs (defaults: `auto-min=20` clustered significant SNPs within `clump-kb`, `p1=1e-4`, `r2=0.5`, `kb=250`). Use `--clump` to force clumping, `--no-clump` to disable it, or `--clump-auto-min 0` to disable automatic triggering.
+
+* `--locus-plot` / `--locus-window` <int> / `--locus-max` <int>  
+generate LocusZoom-style regional LD + gene-track association plots around top/lead SNPs (defaults: `window=250` kb half-window, `max=5` loci per phenotype; gene track plotted when `-gf` is supplied).
+
+* `--export-ssf`  
+export standardized GWAS-SSF v1.0 summary statistics (`.ssf.tsv.gz` + MD5-checksummed `-meta.yaml` sidecar).
 
 * `--plot-format` {png,pdf,svg}  
-output image format for Manhattan, QQ, QC, BSLMM, and summary plots (default: `png`).
+output image format for Manhattan, QQ, LocusZoom, QC, BSLMM, and summary plots (default: `png`).
 
-* `--html-report`  
-generate a self-contained, offline interactive HTML summary report (`report_*.html`) with KPI cards, $\lambda_{\text{GC}}$ badges, embedded plots, searchable/sortable SNP table, and CSV download.
+* `--html-report` / `--no-html-report`  
+a self-contained, offline interactive HTML summary report (`report_*.html`) is **enabled by default** with provenance/configuration summary, warning banner, QC attrition funnel, per-phenotype summary ($\lambda_{\text{GC}}$, $h^2 \pm \text{SE}$, top hit, loci count), tabbed plots with lightbox zoom, searchable/sortable gene-annotated SNP table with CSV download, clumped loci tables, candidate gene overview, and SSF links. Pass `--no-html-report` to disable (or `--html-report` to override `html_report = false` in a config file).
 
 * `--resume`  
 cache and reuse completed VCF filtering, genotype PCA, PLINK BED, and kinship matrix stages under `Output/.vcf2gwas_cache/`.
@@ -468,7 +492,14 @@ e.g. subsetted and filtered VCF and .csv files
 
 ### Output
 
-*vcf2gwas* will create an output folder with a hierarchical structure consisting of multiple folders containing plots, summaries, GEMMA output files, log files and so on, depending on the selected options.  
+*vcf2gwas* will create an output folder with a hierarchical structure consisting of multiple folders containing plots, summaries, GEMMA output files, log files and so on, depending on the selected options.
+
+#### Interactive HTML Report (generated by default)
+Every association run automatically writes a **self-contained, offline interactive HTML report** (`Summary/report_*.html`) that opens directly in any browser with no server or internet required (disable with `--no-html-report`). It brings the full run together in one place:
+* **Provenance & diagnostics:** Exact command line, software version, run configuration, and warning banners for failed phenotypes, genomic inflation ($\lambda_{\text{GC}} > 1.15$), small sample sizes, or automatic LD clumping.
+* **QC & per-phenotype overview:** Sample/variant attrition funnel and a per-phenotype summary table showing $N$, SNP counts, significance threshold, color-coded $\lambda_{\text{GC}}$ badges, GEMMA SNP heritability ($h^2 \pm \text{SE}$), top hit, and clumped loci count.
+* **Interactive plots & tables:** Tabbed plot explorer (Manhattan, Q-Q, LocusZoom regional plots, QC, and BSLMM diagnostics) with click-to-zoom lightbox, a searchable/sortable gene-annotated SNP table with one-click CSV export, clumped lead-SNP tables, candidate gene overview tables, and links to exported GWAS-SSF files.
+
 Below are the QQ-plot and manhattan-plot that are produced when running the test command mentioned in [Installation via conda](#installation-via-conda):  
 <!--[Manhattan-plot](https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_manh.png), [QQ-plot](https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_qq.png)  -->
 <img src="https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_manh.png" alt="Manhattan-plot" width="50%"/><img src="https://github.com/frankvogt/vcf2gwas/blob/main/files/lm_qq.png" alt="QQ-plot" width="50%"/>  
@@ -487,8 +518,13 @@ output/
     │   │   ├── top 1% variants (.csv, includes p_adj under -cm fdr)
     │   │   ├── top 0.1% variants (.csv)
     │   │   └── top 0.01% variants (.csv)
-    │   ├── clumping          (when --clump is enabled)
+    │   ├── clumping          (when --clump or smart auto-clumping runs)
     │   │   └── clumped lead SNPs (.csv)
+    │   ├── locus_plots       (when --locus-plot is enabled)
+    │   │   └── regional LD + gene-track figures (.png/.svg/.pdf)
+    │   ├── ssf               (when --export-ssf is enabled)
+    │   │   ├── summary statistics (.ssf.tsv.gz)
+    │   │   └── metadata sidecar (-meta.yaml)
     │   ├── manhattan
     │   │   └── manhattan plot figure (.png/.svg/.pdf)
     │   └── significant SNP summary file (.csv)
@@ -506,7 +542,7 @@ output/
     ├── Summary
     │   ├── summarized top/significant SNPs (.csv)
     │   ├── gene comparison & overview tables (Upstream, Overlapping, Downstream)
-    │   ├── report_*.html     (when --html-report is enabled)
+    │   ├── report_*.html     (enabled by default; disable with --no-html-report)
     │   └── top_SNPs
     │       └── phenotype top SNPs (.csv)
     └── vcf2gwas log file (.txt)

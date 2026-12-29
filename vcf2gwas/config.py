@@ -97,7 +97,9 @@ def load_config_dict(path: str) -> dict[str, Any]:
 class GwasConfig:
     """Typed configuration for running a vcf2gwas pipeline."""
 
-    vcf: str
+    vcf: str = ""
+    bfile: str | None = None
+    pgen: str | None = None
     pfile: list[str] | None = None
     cfile: str | None = None
     pheno: list[str] | None = None
@@ -144,13 +146,19 @@ class GwasConfig:
     hwe: float | None = None
     suggestive: float | None = None
     clump: bool = False
+    no_clump: bool = False
+    clump_auto_min: int = 20
     clump_p1: float = 1e-4
     clump_r2: float = 0.5
     clump_kb: int = 250
+    locus_plot: bool = False
+    locus_window: int = 250
+    locus_max: int = 5
+    export_ssf: bool = False
     engine: str = "gemma"
     binary: bool = False
     plot_format: str = "png"
-    html_report: bool = False
+    html_report: bool = True
     resume: bool = False
     config_file: str | None = None
     dry_run: bool = False
@@ -166,8 +174,10 @@ class GwasConfig:
         for key, val in overrides.items():
             if val is not None:
                 data[key] = val
-        if not data.get("vcf"):
-            raise ValueError(f"Configuration file '{path}' must specify a 'vcf' input file.")
+        if not (data.get("vcf") or data.get("bfile") or data.get("pgen")):
+            raise ValueError(
+                f"Configuration file '{path}' must specify a genotype input ('vcf', 'bfile', or 'pgen')."
+            )
         data["config_file"] = path
         if not data.get("command_str"):
             data["command_str"] = f"vcf2gwas --config {path}"
@@ -184,10 +194,21 @@ class GwasConfig:
         ts = timestamp or getattr(args, "timestamp", None) or time.strftime("%Y%m%d_%H%M%S")
         if raw_argv is not None:
             cmd_str = "vcf2gwas " + " ".join(raw_argv)
-        else:
+        elif args.vcf:
             cmd_str = f"vcf2gwas -v {args.vcf}"
+        elif getattr(args, "bfile", None):
+            cmd_str = f"vcf2gwas --bfile {args.bfile}"
+        elif getattr(args, "pgen", None):
+            cmd_str = f"vcf2gwas --pgen {args.pgen}"
+        else:
+            cmd_str = "vcf2gwas"
+        html_rep = False if getattr(args, "no_html_report", False) else bool(
+            True if getattr(args, "html_report", None) is None else args.html_report
+        )
         return cls(
-            vcf=args.vcf,
+            vcf=args.vcf or "",
+            bfile=getattr(args, "bfile", None),
+            pgen=getattr(args, "pgen", None),
             pfile=list(args.pfile) if args.pfile is not None else None,
             cfile=args.cfile,
             pheno=list(args.pheno) if args.pheno is not None else None,
@@ -234,13 +255,19 @@ class GwasConfig:
             hwe=args.hwe,
             suggestive=args.suggestive,
             clump=args.clump,
+            no_clump=getattr(args, "no_clump", False),
+            clump_auto_min=getattr(args, "clump_auto_min", 20),
             clump_p1=args.clump_p1,
             clump_r2=args.clump_r2,
             clump_kb=args.clump_kb,
+            locus_plot=getattr(args, "locus_plot", False),
+            locus_window=getattr(args, "locus_window", 250),
+            locus_max=getattr(args, "locus_max", 5),
+            export_ssf=getattr(args, "export_ssf", False),
             engine=args.engine,
             binary=args.binary,
             plot_format=args.plot_format,
-            html_report=args.html_report,
+            html_report=html_rep,
             resume=args.resume,
             config_file=getattr(args, "config", None),
             dry_run=getattr(args, "dry_run", False),
@@ -268,6 +295,12 @@ class WorkerResult:
     lambda_gc: dict[str, float] = field(default_factory=dict)
     clump_paths: list[str] = field(default_factory=list)
     plot_paths: list[str] = field(default_factory=list)
+    heritability: dict[str, dict[str, float | None]] = field(default_factory=dict)
+    locus_plots: list[str] = field(default_factory=list)
+    ssf_paths: list[str] = field(default_factory=list)
+    qc_counts: dict[str, int | None] = field(default_factory=dict)
+    pheno_metrics: dict[str, dict[str, Any]] = field(default_factory=dict)
+    auto_clumped: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -287,3 +320,6 @@ class GwasResult:
     lambda_gc: dict[str, float] = field(default_factory=dict)
     clump_files: list[str] = field(default_factory=list)
     html_report: str | None = None
+    heritability: dict[str, dict[str, float | None]] = field(default_factory=dict)
+    locus_plots: list[str] = field(default_factory=list)
+    ssf_files: list[str] = field(default_factory=list)

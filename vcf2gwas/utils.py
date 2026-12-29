@@ -11,7 +11,9 @@ from vcf2gwas.checkpoint import CheckpointManager
 from vcf2gwas.config import load_config_dict
 from vcf2gwas.dimred import label_point, pca_calc, pheno_transformation, umap_calc
 from vcf2gwas.engines import GemmaEngine, Plink2Engine, RegenieEngine, get_engine
+from vcf2gwas.export import export_gwas_ssf
 from vcf2gwas.gemma import Gemma
+from vcf2gwas.locus import compute_lead_ld_r2, plot_locus_region, select_lead_snps
 from vcf2gwas.io_utils import (
     Converter,
     Processing,
@@ -91,9 +93,11 @@ __all__ = [
     "check_files2",
     "check_files3",
     "compute_lambda_gc",
+    "compute_lead_ld_r2",
     "concat_lists",
     "configure_plot_style",
     "custom_warning",
+    "export_gwas_ssf",
     "flatten_list",
     "fontsize",
     "fontsize2",
@@ -116,6 +120,7 @@ __all__ = [
     "pheno_switcher",
     "pheno_switcher2",
     "pheno_transformation",
+    "plot_locus_region",
     "ppoints",
     "qq_plot",
     "raise_error",
@@ -123,6 +128,7 @@ __all__ = [
     "run_gwas",
     "run_worker",
     "runtime_format",
+    "select_lead_snps",
     "set_cols",
     "set_model",
     "set_n",

@@ -135,6 +135,12 @@ def validate_config(config: GwasConfig, check_binaries: bool = True) -> Validati
         checks.append(ValidationCheck("hwe_filter", "fail", f"--hwe must be in (0.0, 1.0] (got {config.hwe})."))
     if config.geno_pca is not None and config.geno_pca < 1:
         checks.append(ValidationCheck("geno_pca", "fail", f"--geno-pca must be >= 1 (got {config.geno_pca})."))
+    if config.clump_auto_min < 0:
+        checks.append(ValidationCheck("clump_auto_min", "fail", f"--clump-auto-min must be >= 0 (got {config.clump_auto_min})."))
+    if config.locus_window <= 0:
+        checks.append(ValidationCheck("locus_window", "fail", f"--locus-window must be > 0 (got {config.locus_window})."))
+    if config.locus_max < 1:
+        checks.append(ValidationCheck("locus_max", "fail", f"--locus-max must be >= 1 (got {config.locus_max})."))
 
     is_kinship_only = engine_name == "gemma" and (config.gk is not None or config.eigen)
     has_gemma_model = any(
@@ -178,14 +184,26 @@ def validate_config(config: GwasConfig, check_binaries: bool = True) -> Validati
             mode = "binary" if config.binary else "quantitative"
             checks.append(ValidationCheck("model", "pass", f"Engine '{engine_name}' configured for {mode} GWAS."))
 
+    # Genotype source detection (VCF vs PLINK1 --bfile vs PLINK2 --pgen)
+    source_count = sum(bool(x) for x in (config.vcf, config.bfile, config.pgen))
+    source_type = "bfile" if config.bfile else ("pgen" if config.pgen else "vcf")
+    source_label = config.bfile or config.pgen or config.vcf or "genotype input"
+    if source_count > 1:
+        checks.append(
+            ValidationCheck("genotype_input", "fail", "Specify only one genotype input source: -v/--vcf, --bfile, or --pgen.")
+        )
+
     # 2. Required binaries
     if check_binaries:
-        req_tools = ["bcftools", "plink2"]
+        req_tools = ["plink2"]
+        if source_type == "vcf":
+            req_tools.insert(0, "bcftools")
         needs_plink = (
             config.kcpca is not None
             or config.geno_pca is not None
             or (config.cfile is not None and config.cfile.lower() == "pca")
             or config.clump
+            or (config.locus_plot and not config.no_clump)
         )
         if needs_plink:
             req_tools.append("plink")
@@ -209,28 +227,82 @@ def validate_config(config: GwasConfig, check_binaries: bool = True) -> Validati
             checks.append(ValidationCheck("binaries", "pass", f"Found external tools: {', '.join(req_tools)}."))
 
     # 3. Input files
-    vcf_ok = False
-    if not config.vcf:
-        checks.append(ValidationCheck("vcf", "fail", "No VCF file provided (-v/--vcf)."))
-    elif not config.vcf.endswith((".vcf", ".vcf.gz")):
-        checks.append(ValidationCheck("vcf", "fail", f"VCF file must end in .vcf or .vcf.gz (got '{config.vcf}')."))
-    elif not os.path.isfile(config.vcf):
-        checks.append(ValidationCheck("vcf", "fail", f"VCF file not found: '{config.vcf}'."))
-    else:
-        vcf_ok = True
-        checks.append(ValidationCheck("vcf", "pass", f"Found VCF file '{config.vcf}'."))
-
-    vcf_samples, vcf_chroms = _inspect_vcf_header(config.vcf) if vcf_ok else (None, set())
-    if vcf_ok and vcf_samples is not None:
-        checks.append(
-            ValidationCheck(
-                "vcf_samples",
-                "pass" if len(vcf_samples) > 0 else "fail",
-                f"VCF contains {len(vcf_samples)} sample(s) across {len(vcf_chroms)} contig(s)."
-                if len(vcf_samples) > 0
-                else "VCF header contains 0 samples.",
+    vcf_samples: list[str] | None = None
+    vcf_chroms: set[str] = set()
+    if source_type == "bfile" and config.bfile:
+        missing_exts = [ext for ext in ("bed", "bim", "fam") if not os.path.isfile(f"{config.bfile}.{ext}")]
+        if missing_exts:
+            checks.append(
+                ValidationCheck("bfile", "fail", f"Missing PLINK1 file(s) for '{config.bfile}': {', '.join(missing_exts)}.")
             )
-        )
+        else:
+            checks.append(ValidationCheck("bfile", "pass", f"Found PLINK1 fileset '{config.bfile}.{{bed,bim,fam}}'."))
+            try:
+                vcf_samples = Processing.read_plink_samples(config.bfile, "bfile")
+                from vcf2gwas.io_utils import Converter
+
+                cl, _cn, _eff = Converter.read_plink_chroms(config.bfile, "bfile")
+                vcf_chroms = set(cl)
+                checks.append(
+                    ValidationCheck(
+                        "plink_samples",
+                        "pass" if len(vcf_samples) > 0 else "fail",
+                        f"PLINK1 fileset contains {len(vcf_samples)} sample(s) across {len(vcf_chroms)} contig(s)."
+                        if vcf_samples
+                        else "PLINK1 .fam file contains 0 samples.",
+                    )
+                )
+            except Exception as err:
+                checks.append(ValidationCheck("bfile", "fail", f"Failed to inspect PLINK1 fileset: {err}"))
+    elif source_type == "pgen" and config.pgen:
+        missing_exts = [ext for ext in ("pgen", "pvar", "psam") if not os.path.isfile(f"{config.pgen}.{ext}")]
+        if missing_exts:
+            checks.append(
+                ValidationCheck("pgen", "fail", f"Missing PLINK2 file(s) for '{config.pgen}': {', '.join(missing_exts)}.")
+            )
+        else:
+            checks.append(ValidationCheck("pgen", "pass", f"Found PLINK2 fileset '{config.pgen}.{{pgen,pvar,psam}}'."))
+            try:
+                vcf_samples = Processing.read_plink_samples(config.pgen, "pgen")
+                from vcf2gwas.io_utils import Converter
+
+                cl, _cn, _eff = Converter.read_plink_chroms(config.pgen, "pgen")
+                vcf_chroms = set(cl)
+                checks.append(
+                    ValidationCheck(
+                        "plink_samples",
+                        "pass" if len(vcf_samples) > 0 else "fail",
+                        f"PLINK2 fileset contains {len(vcf_samples)} sample(s) across {len(vcf_chroms)} contig(s)."
+                        if vcf_samples
+                        else "PLINK2 .psam file contains 0 samples.",
+                    )
+                )
+            except Exception as err:
+                checks.append(ValidationCheck("pgen", "fail", f"Failed to inspect PLINK2 fileset: {err}"))
+    else:
+        vcf_ok = False
+        if not config.vcf:
+            checks.append(ValidationCheck("vcf", "fail", "No genotype input provided (-v/--vcf, --bfile, or --pgen)."))
+        elif not config.vcf.endswith((".vcf", ".vcf.gz")):
+            checks.append(ValidationCheck("vcf", "fail", f"VCF file must end in .vcf or .vcf.gz (got '{config.vcf}')."))
+        elif not os.path.isfile(config.vcf):
+            checks.append(ValidationCheck("vcf", "fail", f"VCF file not found: '{config.vcf}'."))
+        else:
+            vcf_ok = True
+            checks.append(ValidationCheck("vcf", "pass", f"Found VCF file '{config.vcf}'."))
+
+        if vcf_ok:
+            vcf_samples, vcf_chroms = _inspect_vcf_header(config.vcf)
+            if vcf_samples is not None:
+                checks.append(
+                    ValidationCheck(
+                        "vcf_samples",
+                        "pass" if len(vcf_samples) > 0 else "fail",
+                        f"VCF contains {len(vcf_samples)} sample(s) across {len(vcf_chroms)} contig(s)."
+                        if len(vcf_samples) > 0
+                        else "VCF header contains 0 samples.",
+                    )
+                )
 
     existing_pfiles: list[str] = []
     if not is_kinship_only:
@@ -278,8 +350,8 @@ def validate_config(config: GwasConfig, check_binaries: bool = True) -> Validati
                         ValidationCheck(
                             "sample_overlap",
                             "fail",
-                            f"Zero overlapping sample IDs between '{os.path.basename(config.vcf)}' and '{os.path.basename(pf)}'. "
-                            "Verify sample ID formatting matches the VCF #CHROM header.",
+                            f"Zero overlapping sample IDs between '{os.path.basename(source_label)}' and '{os.path.basename(pf)}'. "
+                            "Verify sample ID formatting matches the genotype sample headers.",
                         )
                     )
                     continue

@@ -178,17 +178,21 @@ class pheno_transformation:
             "logp1",
             "pa",
             "wisconsin",
+            "int",
         ]
         if method not in accepted:
             raise ValueError(f"{method} not an accepted method")
 
-        if breakNA and x.isnull().any().any():
-            raise ValueError("DataFrame contains null values")
-        if (x < 0).any().any():
-            raise ValueError("DataFrame contains negative values")
+        if method != "int":
+            if breakNA and x.isnull().any().any():
+                raise ValueError("DataFrame contains null values")
+            if (x < 0).any().any():
+                raise ValueError("DataFrame contains negative values")
 
         z = x.copy()
-        if method == "total":
+        if method == "int":
+            data = z.apply(pheno_transformation.intTrans, axis=0)
+        elif method == "total":
             data = z.apply(pheno_transformation.totalTrans, axis=axis)
         elif method == "max":
             data = z.apply(pheno_transformation.maxTrans, axis=axis)
@@ -248,3 +252,21 @@ class pheno_transformation:
     @staticmethod
     def standTrans(y: Any) -> Any:
         return (y - np.nanmean(y)) / np.nanstd(y, ddof=1)
+
+    @staticmethod
+    def intTrans(y: Any) -> Any:
+        """Apply Blom's rank-based inverse normal transformation preserving NaNs."""
+        from scipy.stats import norm, rankdata
+
+        arr = pd.to_numeric(pd.Series(y), errors="coerce").to_numpy(dtype=float)
+        out = np.full(arr.shape, np.nan, dtype=float)
+        valid = np.isfinite(arr)
+        n = int(np.sum(valid))
+        if n == 0:
+            return pd.Series(out, index=getattr(y, "index", None))
+        if n == 1 or np.nanstd(arr[valid]) == 0.0:
+            out[valid] = 0.0
+            return pd.Series(out, index=getattr(y, "index", None))
+        ranks = rankdata(arr[valid], method="average")
+        out[valid] = norm.ppf((ranks - 0.375) / (n + 0.25))
+        return pd.Series(out, index=getattr(y, "index", None))

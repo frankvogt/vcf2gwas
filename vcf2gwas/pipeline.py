@@ -352,7 +352,11 @@ def _run_gemma_item(task_args: tuple[Any, ...]) -> str:
     return Gemma.run_gemma(*task_args)
 
 
-def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
+def run_worker(
+    config: GwasConfig,
+    worker_temp: str,
+    genes_df: pd.DataFrame | None = None,
+) -> WorkerResult:
     """Execute genotype/phenotype alignment, GEMMA, and post-processing for one worker slice."""
     start = time.perf_counter()
     configure_plot_style(config.fontsize)
@@ -453,19 +457,30 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
         Log.print_log("Preparing files\n")
         Log.print_log("Checking and adjusting files..")
 
-        snp_prefix = snp_file.removesuffix(".vcf.gz")
-        chrom, _chrom_list = Converter.set_chrom(snp_file2, switch=not config.quiet)
-        subset_name = f"sub{pc_prefix}_{snp_prefix}"
-        subset_temp_1 = subset_name
-        folder = f"files{pc_prefix}_{snp_prefix}"
-
-        subset2 = os.path.join(worker_temp, f"mod_{subset_name}")
-        subset = os.path.join(worker_temp, subset_name)
-        subset_temp = subset
-
-        Log.print_log("Checking individuals in VCF file..")
-        list1 = Processing.process_snp_file(snp_file2)
-        list1_org = list1
+        is_plink_worker = bool(config.bfile)
+        if is_plink_worker and config.bfile:
+            snp_prefix = os.path.basename(config.bfile)
+            _cl_w, _cn_w, chrom = Converter.read_plink_chroms(config.bfile, "bfile")
+            subset_name = f"sub{pc_prefix}_{snp_prefix}"
+            subset_temp_1 = subset_name
+            folder = f"files{pc_prefix}_{snp_prefix}"
+            subset2 = os.path.join(worker_temp, f"mod_{subset_name}")
+            subset = os.path.join(worker_temp, subset_name)
+            Log.print_log("Checking individuals in PLINK BED fileset..")
+            list1 = Processing.read_plink_samples(config.bfile, "bfile")
+            list1_org = list1
+        else:
+            snp_prefix = snp_file.removesuffix(".vcf.gz")
+            chrom, _chrom_list = Converter.set_chrom(snp_file2, switch=not config.quiet)
+            subset_name = f"sub{pc_prefix}_{snp_prefix}"
+            subset_temp_1 = subset_name
+            folder = f"files{pc_prefix}_{snp_prefix}"
+            subset2 = os.path.join(worker_temp, f"mod_{subset_name}")
+            subset = os.path.join(worker_temp, subset_name)
+            subset_temp = subset
+            Log.print_log("Checking individuals in VCF file..")
+            list1 = Processing.process_snp_file(snp_file2)
+            list1_org = list1
 
         diff1a: list[str] = []
         diff1b: list[str] = []
@@ -478,18 +493,25 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
             subset_temp = snp_file2
         else:
             Log.print_log("Checking individuals in phenotype file..")
-            if covar_file is not None:
+            if covar_file is not None and not is_plink_worker:
                 subset_temp_1 = f"temp_{subset_temp_1}"
                 subset_temp = os.path.join(worker_temp, subset_temp_1)
             pheno_df = Processing.load_pheno(pheno_file2)
             list2 = Processing.pheno_index(pheno_df)
             diff1a = Processing.make_diff(list1, list2)
             diff2 = Processing.make_diff(list2, list1)
-            pheno_subset1 = Processing.make_uniform(
-                list1, list2, diff1a, diff2, pheno_df, subset_temp, snp_file2, pheno_file, "phenotype", Log
-            )
+            if is_plink_worker:
+                if len(list2) == len(list1) and set(list2) == set(list1):
+                    Log.print_log("All phenotype and genotype individuals match")
+                else:
+                    Log.print_log("Not all individuals in phenotype and genotype file match")
+                pheno_subset1 = Processing.rm_pheno(pheno_df, diff2, pheno_file)
+            else:
+                pheno_subset1 = Processing.make_uniform(
+                    list1, list2, diff1a, diff2, pheno_df, subset_temp, snp_file2, pheno_file, "phenotype", Log
+                )
             length1 = len(pheno_subset1.columns)
-            if covar_file is not None:
+            if covar_file is not None and not is_plink_worker:
                 subset_temp_1 = f"{subset_temp_1}.vcf.gz"
                 subset_temp = os.path.join(worker_temp, subset_temp_1)
             Log.print_log(
@@ -507,7 +529,14 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
             list3 = Processing.pheno_index(covar_df)
             diff1b = Processing.make_diff(list1, list3)
             diff3 = Processing.make_diff(list3, list1)
-            if set(diff1a) == set(diff1b) and len(set(diff1a)) != 0:
+            if is_plink_worker:
+                if len(list3) == len(list1) and set(list3) == set(list1):
+                    Log.print_log("All covariate and genotype individuals match")
+                else:
+                    Log.print_log("Not all individuals in covariate and genotype file match")
+                pheno_subset2 = Processing.rm_pheno(covar_df, diff3, covar_file)
+                list1 = [i for i in list1 if i not in diff1b]
+            elif set(diff1a) == set(diff1b) and len(set(diff1a)) != 0:
                 pheno_subset2 = Processing.rm_pheno(covar_df, diff3, covar_file)
                 shutil.copy(subset_temp, f"{subset}.vcf.gz")
                 Log.print_log("Not all individuals in covariate and genotype file match")
@@ -521,7 +550,7 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
                 f"Removed {len(diff3)} out of {len(list3)} covariate individuals, {len(list3) - len(diff3)} remaining"
             )
 
-        if model in ("-gk", "-eigen") and pheno_file is None and covar_file is None:
+        if not is_plink_worker and model in ("-gk", "-eigen") and pheno_file is None and covar_file is None:
             shutil.copy(snp_file2, f"{subset}.vcf.gz")
 
         diff1c = list(set(diff1a) & set(diff1b))
@@ -529,59 +558,89 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
         remaining_ind = len(list1_org) - diff_num
 
         if remaining_ind == 0:
-            if not keep:
+            if not keep and not is_plink_worker:
                 Converter.remove_files(subset, pheno_file, subset2, snp_file2)
-            raise_error(ValueError, "No individuals left! Check if IDs in VCF and phenotype file are of the same format", Log)
+            raise_error(ValueError, "No individuals left! Check if IDs in genotype and phenotype file are of the same format", Log)
 
         result.ind_count = remaining_ind
         Log.print_log(f"In total, removed {diff_num} out of {len(list1_org)} genotype individuals, {remaining_ind} remaining")
         Log.print_log("Files successfully adjusted\n")
 
         Log.print_log("Filtering and converting files\n")
-        os.rename(f"{subset}.vcf.gz", f"{subset2}.vcf.gz")
-
-        vcf_stat = os.stat(config.vcf) if os.path.isfile(config.vcf) else None
-        bed_key = worker_ckpt.hash_params(
-            {
-                "vcf_name": os.path.basename(config.vcf),
-                "vcf_size": vcf_stat.st_size if vcf_stat is not None else 0,
-                "vcf_mtime_ns": vcf_stat.st_mtime_ns if vcf_stat is not None else 0,
-                "samples": sorted(list1),
-                "chrom": chrom,
-                "geno": config.geno,
-                "mind": config.mind,
-                "hwe": config.hwe,
-                "split_par": split_par,
-            },
-            [sex_file],
-        )
-        cached_bed = worker_ckpt.get_cached_bed(bed_key)
-        if cached_bed is not None:
-            for ext in ("bed", "bim", "fam"):
-                shutil.copy2(f"{cached_bed}.{ext}", f"{subset2}.{ext}")
-            Log.print_log("Resumed PLINK BED files from checkpoint cache\n")
-        else:
-            Log.print_log("Converting to PLINK BED..")
-            timer = time.perf_counter()
-            bed_kwargs: dict[str, Any] = {"sex_file": sex_file, "split_par": split_par}
-            if config.geno is not None:
-                bed_kwargs["geno"] = config.geno
-            if config.mind is not None:
-                bed_kwargs["mind"] = config.mind
-            if config.hwe is not None:
-                bed_kwargs["hwe"] = config.hwe
-            Converter.make_bed(
-                subset2,
-                chrom,
-                config.memory,
-                config.threads,
-                list1,
-                **bed_kwargs,
+        if is_plink_worker and config.bfile:
+            bed_file_src = f"{config.bfile}.bed"
+            bed_stat = os.stat(bed_file_src) if os.path.isfile(bed_file_src) else None
+            bed_key = worker_ckpt.hash_params(
+                {
+                    "bfile_name": os.path.basename(config.bfile),
+                    "bed_size": bed_stat.st_size if bed_stat is not None else 0,
+                    "bed_mtime_ns": bed_stat.st_mtime_ns if bed_stat is not None else 0,
+                    "samples": sorted(list1),
+                    "chrom": chrom,
+                }
             )
-            Log.print_log(f"Successfully converted to PLINK BED (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})\n")
-            worker_ckpt.save_bed(bed_key, subset2)
+            if len(list1) == len(list1_org) and set(list1) == set(list1_org):
+                for ext in ("bed", "bim", "fam"):
+                    shutil.copy2(f"{config.bfile}.{ext}", f"{subset2}.{ext}")
+                Log.print_log("Copied prepared PLINK BED files for worker\n")
+            else:
+                Log.print_log("Subsetting PLINK BED files to matching samples..")
+                Converter.prepare_plink_input(
+                    config.bfile,
+                    "bfile",
+                    subset2,
+                    min_af=0.0,
+                    chrom=chrom,
+                    memory=config.memory,
+                    threads=config.threads,
+                    keep_samples=list1,
+                )
+        else:
+            os.rename(f"{subset}.vcf.gz", f"{subset2}.vcf.gz")
+
+            vcf_stat = os.stat(config.vcf) if os.path.isfile(config.vcf) else None
+            bed_key = worker_ckpt.hash_params(
+                {
+                    "vcf_name": os.path.basename(config.vcf),
+                    "vcf_size": vcf_stat.st_size if vcf_stat is not None else 0,
+                    "vcf_mtime_ns": vcf_stat.st_mtime_ns if vcf_stat is not None else 0,
+                    "samples": sorted(list1),
+                    "chrom": chrom,
+                    "geno": config.geno,
+                    "mind": config.mind,
+                    "hwe": config.hwe,
+                    "split_par": split_par,
+                },
+                [sex_file],
+            )
+            cached_bed = worker_ckpt.get_cached_bed(bed_key)
+            if cached_bed is not None:
+                for ext in ("bed", "bim", "fam"):
+                    shutil.copy2(f"{cached_bed}.{ext}", f"{subset2}.{ext}")
+                Log.print_log("Resumed PLINK BED files from checkpoint cache\n")
+            else:
+                Log.print_log("Converting to PLINK BED..")
+                timer = time.perf_counter()
+                bed_kwargs: dict[str, Any] = {"sex_file": sex_file, "split_par": split_par}
+                if config.geno is not None:
+                    bed_kwargs["geno"] = config.geno
+                if config.mind is not None:
+                    bed_kwargs["mind"] = config.mind
+                if config.hwe is not None:
+                    bed_kwargs["hwe"] = config.hwe
+                Converter.make_bed(
+                    subset2,
+                    chrom,
+                    config.memory,
+                    config.threads,
+                    list1,
+                    **bed_kwargs,
+                )
+                Log.print_log(f"Successfully converted to PLINK BED (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})\n")
+                worker_ckpt.save_bed(bed_key, subset2)
 
         n_vars_bed, n_samples_bed = Converter.count_plink_bed(subset2)
+        result.qc_counts = {"variants_plink": n_vars_bed, "samples_plink": n_samples_bed}
         if n_vars_bed is not None:
             Log.print_log(f"Variants remaining after PLINK QC: {n_vars_bed}")
             if n_vars_bed == 0:
@@ -591,7 +650,7 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
             if n_samples_bed == 0:
                 raise_error(ValueError, "No samples remain after PLINK QC filtering!", Log)
 
-        if not keep:
+        if not keep and not is_plink_worker:
             Converter.remove_files(subset, pheno_file, subset2, snp_file2)
 
         if pca is not None:
@@ -827,6 +886,8 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
                         suggestive=config.suggestive,
                         plot_format=config.plot_format,
                         clump=config.clump,
+                        no_clump=config.no_clump,
+                        clump_auto_min=config.clump_auto_min,
                         clump_p1=config.clump_p1,
                         clump_r2=config.clump_r2,
                         clump_kb=config.clump_kb,
@@ -834,11 +895,26 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
                         memory=config.memory,
                         threads=config.threads,
                         chrom=chrom,
+                        locus_plot=config.locus_plot,
+                        locus_window=config.locus_window,
+                        locus_max=config.locus_max,
+                        genes_df=genes_df,
+                        export_ssf=config.export_ssf,
+                        engine_name=engine_name,
+                        n_samples=remaining_ind,
                     )
                     if post_meta.get("lambda_gc") is not None:
                         result.lambda_gc[col_lbl] = float(post_meta["lambda_gc"])
                     if post_meta.get("clump_file") is not None:
                         result.clump_paths.append(str(post_meta["clump_file"]))
+                    if post_meta.get("heritability") is not None:
+                        result.heritability[col_lbl] = post_meta["heritability"]
+                    if post_meta.get("auto_clumped"):
+                        result.auto_clumped.append(col_lbl)
+                    if post_meta.get("pheno_metric"):
+                        result.pheno_metrics[col_lbl] = post_meta["pheno_metric"]
+                    result.locus_plots.extend(post_meta.get("locus_plots", []))
+                    result.ssf_paths.extend(post_meta.get("ssf_files", []))
                     result.plot_paths.extend(post_meta.get("plot_files", []))
             Log.print_log("Analysis of association results completed successfully\n")
 
@@ -886,9 +962,9 @@ def run_worker(config: GwasConfig, worker_temp: str) -> WorkerResult:
     return result
 
 
-def _run_worker_task(task: tuple[GwasConfig, str]) -> WorkerResult:
-    cfg, w_temp = task
-    return run_worker(cfg, w_temp)
+def _run_worker_task(task: tuple[GwasConfig, str, pd.DataFrame | None]) -> WorkerResult:
+    cfg, w_temp, genes_df = task
+    return run_worker(cfg, w_temp, genes_df=genes_df)
 
 
 def run_gwas(config: GwasConfig) -> GwasResult:
@@ -928,10 +1004,24 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             )
 
         ckpt = CheckpointManager(out_dir, enabled=config.resume)
-        snp_file2 = config.vcf
-        if not snp_file2.endswith((".vcf", ".vcf.gz")):
-            raise ValueError("VCF file is neither in .vcf or .vcf.gz format")
-        snp_file = os.path.split(snp_file2)[1]
+        source_count = sum(bool(x) for x in (config.vcf, config.bfile, config.pgen))
+        if source_count > 1:
+            raise ValueError("Specify only one genotype input source: -v/--vcf, --bfile, or --pgen")
+        if source_count == 0:
+            raise ValueError("No genotype input specified (-v/--vcf, --bfile, or --pgen)")
+        geno_source_type = "bfile" if config.bfile else ("pgen" if config.pgen else "vcf")
+        if geno_source_type == "bfile" and config.bfile:
+            snp_file2 = config.bfile
+            snp_file = os.path.basename(config.bfile)
+        elif geno_source_type == "pgen" and config.pgen:
+            snp_file2 = config.pgen
+            snp_file = os.path.basename(config.pgen)
+        else:
+            snp_file2 = config.vcf
+            if not snp_file2.endswith((".vcf", ".vcf.gz")):
+                raise ValueError("VCF file is neither in .vcf or .vcf.gz format")
+            snp_file = os.path.split(snp_file2)[1]
+        qc_funnel: list[dict[str, Any]] = []
 
         pheno_files_raw = config.pfile
         pheno_files_temp: list[str] | None = None
@@ -1089,7 +1179,12 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                     else:
                         Log.print_log(f"Gene comparison with: {s_name}")
 
-            check_files(snp_file2, gene_file, gene_file_path)
+            if geno_source_type == "vcf":
+                check_files(snp_file2, gene_file, gene_file_path)
+            elif gene_file is not None:
+                for gf_name, gf_path in zip(gene_file, gene_file_path):
+                    if not os.path.isfile(gf_path):
+                        raise FileNotFoundError(f'Gene file "{gf_name}" does not exist ({gf_path})')
             if pheno_files is not None:
                 for idx_pf, pf_name in enumerate(pheno_files):
                     check_files2(pf_name, os.path.join(pheno_files_path[idx_pf], pf_name))
@@ -1349,100 +1444,202 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             if memory2 == 0:
                 raise_error(MemoryError, "Memory not sufficient to carry out analysis!", Log)
 
-            if snp_file.endswith(".vcf"):
-                Log.print_log("\nCompressing VCF file..")
-                timer = time.perf_counter()
-                snp_file2 = Converter.compress_snp_file(snp_file2)
-                snp_file = f"{snp_file}.gz"
-                Log.print_log(f"VCF file successfully compressed (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
-
-            snp_prefix = snp_file.removesuffix(".vcf.gz") if snp_file.endswith(".vcf.gz") else snp_file.removesuffix(".gz")
-
-            Log.print_log("\nIndexing VCF file..")
-            if not os.path.exists(f"{snp_file2}.csi"):
-                timer = time.perf_counter()
-                Converter.index_vcf(snp_file2)
-                Log.print_log(f"VCF file successfully indexed (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
-            else:
-                Log.print_log("VCF file already indexed")
-
-            chr2, chr_num = Converter.check_chrom(snp_file2, chr_filter)
-            chr_list = chr2
-            chr3 = listtostring(chr2, ", ") or ""
-            chr_str: str | None = None if chr_filter is None else (listtostring(chr2, ",") or None)
-
-            temp_dir = os.path.join(dir_temp, "VCF")
-            make_dir(temp_dir)
-            snp_file2_org = snp_file2
-            snp_file2_filtered = os.path.join(temp_dir, snp_file)
-
-            chrom, chrom_list = Converter.set_chrom(snp_file2_org, switch=False)
-            if not noqc:
-                Log.print_log("\nStarting genotype Quality Control..")
-                timer = time.perf_counter()
-                QC.geno_QC(snp_file2_org, dir_temp, qc_dir, chrom_list, Log, plot_format=config.plot_format)
-                Log.print_log(f"Quality control successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
-
-            before_vars = Converter.count_variants_vcf(snp_file2_org)
-            if before_vars is not None:
-                Log.print_log(f"\nVariants before filtering: {before_vars}")
-
-            vcf_cache_key = ckpt.hash_params({"minaf": min_af, "chr": chr_str}, [snp_file2_org])
-            cached_vcf = ckpt.get_cached_file("filtered_vcf", vcf_cache_key, snp_file)
-            if cached_vcf is not None:
-                shutil.copy2(cached_vcf, snp_file2_filtered)
-                Log.print_log(f"Resumed filtered VCF from checkpoint cache (minaf={min_af})")
-            else:
-                Log.print_log(f"\nFiltering SNPs..\nMinor allele frequency: {min_af}")
-                timer = time.perf_counter()
-                Converter.filter_snps(min_af, snp_file2_org, snp_file2_filtered, chr_str)
-                Log.print_log(f"SNPs successfully filtered (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
-                ckpt.save_file("filtered_vcf", vcf_cache_key, snp_file2_filtered, snp_file)
-
-            after_vars = Converter.count_variants_vcf(snp_file2_filtered)
-            if after_vars is not None:
-                Log.print_log(f"Variants after filtering (minaf={min_af}): {after_vars}")
-                if after_vars == 0:
-                    raise_error(
-                        ValueError,
-                        "No variants remain after SNP filtering! Relax -q/--minaf or -chr filters.",
-                        Log,
-                    )
-            if os.path.exists(f"{snp_file2_org}.csi"):
-                os.remove(f"{snp_file2_org}.csi")
-
             covar_cols: list[str] = []
             pca_csv_path = os.path.join(dir_temp, "vcf2gwas_geno_pca.csv")
-            if geno_pca_switch:
-                pca_key = ckpt.hash_params({"vcf_key": vcf_cache_key, "n_pca": n_pca, "minaf": min_af, "chr": chr_str})
-                cached_pca = ckpt.get_cached_file("geno_pca", pca_key, "vcf2gwas_geno_pca.csv")
-                if cached_pca is not None:
-                    shutil.copy2(cached_pca, pca_csv_path)
-                    covar_cols = pd.read_csv(pca_csv_path, index_col=0, nrows=0).columns.astype(str).tolist()
-                    Log.print_log("Resumed genotype PCA covariates from checkpoint cache")
+            prepared_bfile: str | None = None
+
+            if geno_source_type in ("bfile", "pgen"):
+                snp_prefix = snp_file
+                chr2, chr_num, chrom = Converter.read_plink_chroms(snp_file2, geno_source_type, chr_filter)
+                chr_list = chr2
+                chr3 = listtostring(chr2, ", ") or ""
+                chr_str = None if chr_filter is None else (listtostring(chr2, ",") or None)
+                chrom_list = list(chr2)
+
+                raw_samples_plink = Processing.read_plink_samples(snp_file2, geno_source_type)
+                var_file = f"{snp_file2}.pvar" if geno_source_type == "pgen" else f"{snp_file2}.bim"
+                raw_vars_plink: int | None = None
+                if os.path.isfile(var_file):
+                    with open(var_file, encoding="utf-8", errors="replace") as vfh:
+                        raw_vars_plink = sum(1 for ln in vfh if ln.strip() and not ln.startswith("#"))
+                qc_funnel.append({"stage": f"Raw {geno_source_type.upper()} input", "variants": raw_vars_plink, "samples": len(raw_samples_plink)})
+
+                plink_temp_dir = os.path.join(dir_temp, "PLINK")
+                make_dir(plink_temp_dir)
+                prepared_bfile = os.path.join(plink_temp_dir, snp_prefix)
+                plink_key = ckpt.hash_params(
+                    {
+                        "source_type": geno_source_type,
+                        "minaf": min_af,
+                        "chr": chr_str,
+                        "geno": config.geno,
+                        "mind": config.mind,
+                        "hwe": config.hwe,
+                        "split_par": config.split_par,
+                    },
+                    [f"{snp_file2}.{'pgen' if geno_source_type == 'pgen' else 'bed'}", config.sex_file],
+                )
+                cached_plink = ckpt.get_cached_bed(plink_key)
+                if cached_plink is not None:
+                    for ext in ("bed", "bim", "fam"):
+                        shutil.copy2(f"{cached_plink}.{ext}", f"{prepared_bfile}.{ext}")
+                    Log.print_log(f"Resumed prepared PLINK BED fileset from checkpoint cache ({geno_source_type})")
                 else:
-                    Log.print_log("\nExtracting principal components from VCF file..")
+                    Log.print_log(f"\nPreparing {geno_source_type.upper()} input via plink2..")
                     timer = time.perf_counter()
-                    list1 = Processing.process_snp_file(snp_file2_filtered)
-                    covar_cols = Processing.pca_analysis2(snp_file2_filtered, n_pca, memory, threads, chrom, list1, dir_temp)
-                    Log.print_log(f"PCA successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
-                    ckpt.save_file("geno_pca", pca_key, pca_csv_path, "vcf2gwas_geno_pca.csv")
-
-                if combine_covar_pca and orig_covar_path is not None:
-                    combined_path = os.path.join(dir_temp, "vcf2gwas_combined_covar.csv")
-                    covar2, covar_cols = Processing.merge_covar_and_pca(
-                        orig_covar_path, pca_csv_path, combined_path, selected_covar_cols=user_covar_sel
+                    Converter.prepare_plink_input(
+                        snp_file2,
+                        geno_source_type,
+                        prepared_bfile,
+                        min_af=min_af,
+                        chrom=chrom,
+                        memory=memory,
+                        threads=threads,
+                        chr_list=chr2 if chr_filter is not None else None,
+                        sex_file=config.sex_file,
+                        split_par=config.split_par,
+                        geno=config.geno,
+                        mind=config.mind,
+                        hwe=config.hwe,
                     )
-                    B = True
-                    Log.print_log(f"Merged covariate file and genotype PCs into {len(covar_cols)} total covariates")
+                    Log.print_log(f"PLINK input prepared (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                    ckpt.save_bed(plink_key, prepared_bfile)
 
-            # Build per-worker configurations directly (no argv rewriting or subprocess re-invocation)
-            base_worker_cfg = dataclasses.replace(
-                config,
-                vcf=snp_file2_filtered,
-                memory=memory2,
-                timestamp=timestamp2,
-            )
+                filt_vars, filt_samps = Converter.count_plink_bed(prepared_bfile)
+                qc_funnel.append({"stage": f"Filtered ({geno_source_type.upper()} QC)", "variants": filt_vars, "samples": filt_samps})
+                if filt_vars == 0:
+                    raise_error(ValueError, "No variants remain after PLINK QC filtering!", Log)
+                if filt_samps == 0:
+                    raise_error(ValueError, "No samples remain after PLINK QC filtering!", Log)
+
+                if geno_pca_switch:
+                    pca_key = ckpt.hash_params({"plink_key": plink_key, "n_pca": n_pca})
+                    cached_pca = ckpt.get_cached_file("geno_pca", pca_key, "vcf2gwas_geno_pca.csv")
+                    if cached_pca is not None:
+                        shutil.copy2(cached_pca, pca_csv_path)
+                        covar_cols = pd.read_csv(pca_csv_path, index_col=0, nrows=0).columns.astype(str).tolist()
+                        Log.print_log("Resumed genotype PCA covariates from checkpoint cache")
+                    else:
+                        Log.print_log("\nExtracting principal components from PLINK fileset..")
+                        timer = time.perf_counter()
+                        covar_cols = Processing.pca_from_bfile(prepared_bfile, n_pca, memory, threads, chrom, dir_temp)
+                        Log.print_log(f"PCA successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                        ckpt.save_file("geno_pca", pca_key, pca_csv_path, "vcf2gwas_geno_pca.csv")
+
+                    if combine_covar_pca and orig_covar_path is not None:
+                        combined_path = os.path.join(dir_temp, "vcf2gwas_combined_covar.csv")
+                        covar2, covar_cols = Processing.merge_covar_and_pca(
+                            orig_covar_path, pca_csv_path, combined_path, selected_covar_cols=user_covar_sel
+                        )
+                        B = True
+                        Log.print_log(f"Merged covariate file and genotype PCs into {len(covar_cols)} total covariates")
+
+                base_worker_cfg = dataclasses.replace(
+                    config,
+                    vcf="",
+                    bfile=prepared_bfile,
+                    pgen=None,
+                    memory=memory2,
+                    timestamp=timestamp2,
+                )
+            else:
+                if snp_file.endswith(".vcf"):
+                    Log.print_log("\nCompressing VCF file..")
+                    timer = time.perf_counter()
+                    snp_file2 = Converter.compress_snp_file(snp_file2)
+                    snp_file = f"{snp_file}.gz"
+                    Log.print_log(f"VCF file successfully compressed (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+
+                snp_prefix = snp_file.removesuffix(".vcf.gz") if snp_file.endswith(".vcf.gz") else snp_file.removesuffix(".gz")
+
+                Log.print_log("\nIndexing VCF file..")
+                if not os.path.exists(f"{snp_file2}.csi"):
+                    timer = time.perf_counter()
+                    Converter.index_vcf(snp_file2)
+                    Log.print_log(f"VCF file successfully indexed (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                else:
+                    Log.print_log("VCF file already indexed")
+
+                chr2, chr_num = Converter.check_chrom(snp_file2, chr_filter)
+                chr_list = chr2
+                chr3 = listtostring(chr2, ", ") or ""
+                chr_str = None if chr_filter is None else (listtostring(chr2, ",") or None)
+
+                temp_dir = os.path.join(dir_temp, "VCF")
+                make_dir(temp_dir)
+                snp_file2_org = snp_file2
+                snp_file2_filtered = os.path.join(temp_dir, snp_file)
+
+                chrom, chrom_set = Converter.set_chrom(snp_file2_org, switch=False)
+                chrom_list = sorted(chrom_set)
+                if not noqc:
+                    Log.print_log("\nStarting genotype Quality Control..")
+                    timer = time.perf_counter()
+                    QC.geno_QC(snp_file2_org, dir_temp, qc_dir, chrom_list, Log, plot_format=config.plot_format)
+                    Log.print_log(f"Quality control successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+
+                before_vars = Converter.count_variants_vcf(snp_file2_org)
+                if before_vars is not None:
+                    Log.print_log(f"\nVariants before filtering: {before_vars}")
+
+                vcf_cache_key = ckpt.hash_params({"minaf": min_af, "chr": chr_str}, [snp_file2_org])
+                cached_vcf = ckpt.get_cached_file("filtered_vcf", vcf_cache_key, snp_file)
+                if cached_vcf is not None:
+                    shutil.copy2(cached_vcf, snp_file2_filtered)
+                    Log.print_log(f"Resumed filtered VCF from checkpoint cache (minaf={min_af})")
+                else:
+                    Log.print_log(f"\nFiltering SNPs..\nMinor allele frequency: {min_af}")
+                    timer = time.perf_counter()
+                    Converter.filter_snps(min_af, snp_file2_org, snp_file2_filtered, chr_str)
+                    Log.print_log(f"SNPs successfully filtered (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                    ckpt.save_file("filtered_vcf", vcf_cache_key, snp_file2_filtered, snp_file)
+
+                after_vars = Converter.count_variants_vcf(snp_file2_filtered)
+                if after_vars is not None:
+                    Log.print_log(f"Variants after filtering (minaf={min_af}): {after_vars}")
+                    if after_vars == 0:
+                        raise_error(
+                            ValueError,
+                            "No variants remain after SNP filtering! Relax -q/--minaf or -chr filters.",
+                            Log,
+                        )
+                qc_funnel.append({"stage": "Raw VCF input", "variants": before_vars if before_vars is not None else "-", "samples": "-"})
+                qc_funnel.append({"stage": f"Filtered VCF (minaf={min_af})", "variants": after_vars if after_vars is not None else "-", "samples": "-"})
+                if os.path.exists(f"{snp_file2_org}.csi"):
+                    os.remove(f"{snp_file2_org}.csi")
+
+                if geno_pca_switch:
+                    pca_key = ckpt.hash_params({"vcf_key": vcf_cache_key, "n_pca": n_pca, "minaf": min_af, "chr": chr_str})
+                    cached_pca = ckpt.get_cached_file("geno_pca", pca_key, "vcf2gwas_geno_pca.csv")
+                    if cached_pca is not None:
+                        shutil.copy2(cached_pca, pca_csv_path)
+                        covar_cols = pd.read_csv(pca_csv_path, index_col=0, nrows=0).columns.astype(str).tolist()
+                        Log.print_log("Resumed genotype PCA covariates from checkpoint cache")
+                    else:
+                        Log.print_log("\nExtracting principal components from VCF file..")
+                        timer = time.perf_counter()
+                        list1 = Processing.process_snp_file(snp_file2_filtered)
+                        covar_cols = Processing.pca_analysis2(snp_file2_filtered, n_pca, memory, threads, chrom, list1, dir_temp)
+                        Log.print_log(f"PCA successful (Duration: {runtime_format(round(time.perf_counter() - timer, 2))})")
+                        ckpt.save_file("geno_pca", pca_key, pca_csv_path, "vcf2gwas_geno_pca.csv")
+
+                    if combine_covar_pca and orig_covar_path is not None:
+                        combined_path = os.path.join(dir_temp, "vcf2gwas_combined_covar.csv")
+                        covar2, covar_cols = Processing.merge_covar_and_pca(
+                            orig_covar_path, pca_csv_path, combined_path, selected_covar_cols=user_covar_sel
+                        )
+                        B = True
+                        Log.print_log(f"Merged covariate file and genotype PCs into {len(covar_cols)} total covariates")
+
+                # Build per-worker configurations directly (no argv rewriting or subprocess re-invocation)
+                base_worker_cfg = dataclasses.replace(
+                    config,
+                    vcf=snp_file2_filtered,
+                    bfile=None,
+                    pgen=None,
+                    memory=memory2,
+                    timestamp=timestamp2,
+                )
             if covar is None:
                 base_worker_cfg = dataclasses.replace(base_worker_cfg, cfile=None, covar=None)
             else:
@@ -1504,9 +1701,20 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             make_dir(log_path2)
             Log.print_log("\nFile preparations completed")
 
+            primary_genes_df: pd.DataFrame | None = None
+            if config.locus_plot and gene_file_path:
+                try:
+                    gf0 = gene_file_path[0]
+                    if gf0.lower().endswith((".gff", ".gff3", ".gtf", ".gff.gz", ".gff3.gz", ".gtf.gz")):
+                        primary_genes_df = Summary.gff_converter(gf0)
+                    else:
+                        primary_genes_df = pd.read_csv(gf0, sep=",", compression="infer")
+                except Exception:
+                    primary_genes_df = None
+
             Log.print_log("\nStarting analysis..")
             worker_tasks = [
-                (w_cfg, os.path.join(dir_temp, f"worker_{idx_w}"))
+                (w_cfg, os.path.join(dir_temp, f"worker_{idx_w}"), primary_genes_df)
                 for idx_w, w_cfg in enumerate(worker_configs)
             ]
             if len(worker_tasks) == 1:
@@ -1690,6 +1898,22 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             all_lambda_gc = {k: v for wr in worker_results for k, v in wr.lambda_gc.items()}
             all_clump_files = [p for wr in worker_results for p in wr.clump_paths]
             all_plot_paths = [p for wr in worker_results for p in wr.plot_paths]
+            all_heritability = {k: v for wr in worker_results for k, v in wr.heritability.items()}
+            all_locus_plots = [p for wr in worker_results for p in wr.locus_plots]
+            all_ssf_files = [p for wr in worker_results for p in wr.ssf_paths]
+            all_pheno_metrics = {k: v for wr in worker_results for k, v in wr.pheno_metrics.items()}
+            all_auto_clumped = [p for wr in worker_results for p in wr.auto_clumped]
+
+            plink_qc_vars = [wr.qc_counts["variants_plink"] for wr in worker_results if wr.qc_counts.get("variants_plink") is not None]
+            plink_qc_samps = [wr.qc_counts["samples_plink"] for wr in worker_results if wr.qc_counts.get("samples_plink") is not None]
+            if plink_qc_vars or plink_qc_samps:
+                qc_funnel.append(
+                    {
+                        "stage": "Post-PLINK QC",
+                        "variants": _format_range_ints([v for v in plink_qc_vars if v is not None]) if plink_qc_vars else "-",
+                        "samples": _format_range_ints([s for s in plink_qc_samps if s is not None]) if plink_qc_samps else "-",
+                    }
+                )
 
             snp_total = _format_range_ints(all_snp_total)
             snp_sig = "-" if noplot else _format_range_ints(all_snp_sig)
@@ -1698,7 +1922,18 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             gemma_count_disp = _format_range_ints(all_gemma_ind, zero_as_dash=True)
             failed_list_str = listtostring(all_failed, ",") or ""
 
-            if config.html_report:
+            qc_funnel.append({"stage": "Analyzed in GWAS", "variants": snp_total, "samples": gemma_count_disp})
+
+            all_qc_plots: list[str] = []
+            qc_root = os.path.join(path, "QC", f"QC_{timestamp2}")
+            if os.path.isdir(qc_root):
+                for root_q, _dirs_q, files_q in os.walk(qc_root):
+                    for fn_q in sorted(files_q):
+                        if fn_q.lower().endswith((".png", ".svg", ".pdf")):
+                            all_qc_plots.append(os.path.join(root_q, fn_q))
+
+            input_str = config.command_str or f"vcf2gwas {'--bfile ' + config.bfile if config.bfile else ('--pgen ' + config.pgen if config.pgen else '-v ' + config.vcf)}"
+            if config.html_report and model not in ("-gk", "-eigen", None):
                 html_report_path = generate_html_report(
                     out_dir=path,
                     version=version,
@@ -1715,10 +1950,31 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                     plot_paths=all_plot_paths,
                     clump_files=all_clump_files,
                     summary_dir=summary_dir_out,
+                    command_str=input_str,
+                    qc_funnel=qc_funnel,
+                    pheno_metrics=all_pheno_metrics,
+                    heritability=all_heritability,
+                    locus_plots=all_locus_plots,
+                    qc_plots=all_qc_plots,
+                    ssf_files=all_ssf_files,
+                    failed_phenotypes=all_failed,
+                    auto_clumped=all_auto_clumped,
+                    run_params={
+                        "Genotype Source": geno_source_type.upper(),
+                        "MAF (--minaf)": min_af,
+                        "Variant Missingness (--geno)": config.geno,
+                        "Sample Missingness (--mind)": config.mind,
+                        "HWE (--hwe)": config.hwe,
+                        "Genotype PCs (--geno-pca)": config.geno_pca,
+                        "Covariates": covar,
+                        "Transform": transform_metric,
+                        "Suggestive Line": config.suggestive,
+                        "Plot Format": config.plot_format,
+                        "Threads / Memory": f"{threads} / {memory} MB",
+                    },
                 )
                 Log.print_log(f'Interactive HTML report saved as "{html_report_path}"')
 
-            input_str = config.command_str or f"vcf2gwas -v {config.vcf}"
             Log.summary(
                 snp_file,
                 pheno_files_str,
@@ -1777,6 +2033,7 @@ def run_gwas(config: GwasConfig) -> GwasResult:
                 mind=config.mind,
                 hwe=config.hwe,
                 clump=config.clump,
+                heritability=all_heritability,
             )
 
         if model is not None:
@@ -1799,6 +2056,9 @@ def run_gwas(config: GwasConfig) -> GwasResult:
             lambda_gc=all_lambda_gc,
             clump_files=all_clump_files,
             html_report=html_report_path,
+            heritability=all_heritability,
+            locus_plots=all_locus_plots,
+            ssf_files=all_ssf_files,
         )
     finally:
         shutil.rmtree(dir_temp, ignore_errors=True)

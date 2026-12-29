@@ -51,7 +51,7 @@ vcf2gwas \
   -lmm -gf AT -nq \
   -o /tmp/vcf2gwas-tests/gemma_lmm
 ```
-Standard GEMMA LMM on *A. thaliana* `avrRpm` with automatic relatedness matrix estimation and *A. thaliana* (`AT`) gene annotation.
+Standard GEMMA LMM on *A. thaliana* `avrRpm` with automatic relatedness matrix estimation and *A. thaliana* (`AT`) gene annotation. GEMMA LMM logs, `Summary_*.txt`, and the default HTML report also display SNP heritability ($h^2$ / PVE $\pm$ SE).
 
 ### 2.3 Multivariate LMM (`-lmm --multi`) on multiple quantitative traits
 ```bash
@@ -118,6 +118,17 @@ vcf2gwas \
   -o /tmp/vcf2gwas-tests/pheno_umap_covar
 ```
 Computes 2 UMAP embeddings from the phenotype matrix and passes them as covariates via `-asc`.
+
+### 3.3 Rank-based Inverse Normal Transformation (`-t int`)
+```bash
+vcf2gwas \
+  -v vcf2gwas/input/example_chrx.vcf.gz \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  --sex-file vcf2gwas/input/example_sex.txt \
+  -t int -lmm -nq \
+  -o /tmp/vcf2gwas-tests/pheno_int
+```
+Applies Blom's rank-based inverse normal transformation column-wise across non-missing observations (handles negative values, ties, `NA`s, and constant columns).
 
 ---
 
@@ -201,9 +212,9 @@ Sets a manual significance threshold at $-\log_{10}(p) = 4$, skips text label pl
 
 ---
 
-## 7. Gene Annotation (`.gtf.gz` + Overlapping Genes) & LD Clumping (`--clump`)
+## 7. Gene Annotation (`.gtf.gz` + Overlapping Genes), Smart LD Clumping & LocusZoom Plots
 
-### 7.1 GTF.gz annotation with overlapping & flanking genes + LD clumping
+### 7.1 GTF.gz annotation with overlapping & flanking genes + explicit LD clumping
 ```bash
 vcf2gwas \
   -v vcf2gwas/input/example_chrx.vcf.gz \
@@ -224,10 +235,55 @@ vcf2gwas \
   -cf files/Comparison/dataset/mouse_hs1940.csv -c MCH \
   --geno-pca 3 -q 0.05 --geno 0.1 \
   -lmm -cm fdr -gf MM --clump --clump-p1 1e-3 \
-  --html-report -nq \
+  -nq \
   -o /tmp/vcf2gwas-tests/mouse_lmm_full
 ```
-Full real-cohort integration test combining covariates, genotype PCs, QC filters, LMM, FDR, mouse gene annotation, LD clumping, and HTML reporting.
+Full real-cohort integration test combining covariates, genotype PCs, QC filters, LMM (with $h^2$ / PVE), FDR, mouse gene annotation, LD clumping, and the default-on HTML report.
+
+### 7.3 Smart Automatic LD Clumping (`--clump-auto-min`, `--no-clump`)
+```bash
+# Default auto-clumping (--clump-auto-min 20 within --clump-kb 250) on clustered hits
+vcf2gwas \
+  -v vcf2gwas/input/example.vcf.gz \
+  -pf vcf2gwas/input/example.csv -p 1 \
+  -lm -gf AT -nq \
+  -o /tmp/vcf2gwas-tests/auto_clump_default
+
+# Lower threshold to trigger auto-clumping more readily
+vcf2gwas \
+  -v vcf2gwas/input/example.vcf.gz \
+  -pf vcf2gwas/input/example.csv -p 1 \
+  -lm -gf AT --clump-auto-min 5 -nq \
+  -o /tmp/vcf2gwas-tests/auto_clump_5
+
+# Disable automatic clumping (--no-clump or --clump-auto-min 0)
+vcf2gwas \
+  -v vcf2gwas/input/example.vcf.gz \
+  -pf vcf2gwas/input/example.csv -p 1 \
+  -lm -gf AT --no-clump -nq \
+  -o /tmp/vcf2gwas-tests/auto_clump_off
+```
+Verifies automatic `plink --clump` activation on dense significant peaks (logged and noted in the HTML report banner) and clean opt-out with `--no-clump` / `--clump-auto-min 0`.
+
+### 7.4 LocusZoom-Style Regional LD + Gene-Track Plots (`--locus-plot`, `--locus-window`, `--locus-max`)
+```bash
+# PNG regional LD + A. thaliana gene-track plots around top 3 loci (250 kb half-window)
+vcf2gwas \
+  -v vcf2gwas/input/example.vcf.gz \
+  -pf vcf2gwas/input/example.csv -p 1 \
+  -lmm -gf AT --locus-plot --locus-window 250 --locus-max 3 -nq \
+  -o /tmp/vcf2gwas-tests/locus_plots_at
+
+# SVG regional LD + GTF gene-track plot on synthetic causal locus
+vcf2gwas \
+  -v vcf2gwas/input/example_chrx.vcf.gz \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  --sex-file vcf2gwas/input/example_sex.txt \
+  -lm -cm fdr -gf vcf2gwas/input/example_genes.gtf.gz \
+  --locus-plot --locus-window 250 --locus-max 2 --plot-format svg -nq \
+  -o /tmp/vcf2gwas-tests/locus_plots_svg
+```
+Checks `locus_plots/` outputs colored by pairwise LD $r^2$ with staggered gene-track subplots and confirms regional plots are embedded in `Summary/report_*.html`.
 
 ---
 
@@ -240,10 +296,10 @@ vcf2gwas \
   -pf vcf2gwas/input/example_quant.csv -ap \
   -cf vcf2gwas/input/example_covar.csv -ac --geno-pca 2 \
   --sex-file vcf2gwas/input/example_sex.txt \
-  --engine plink2 -cm fdr --suggestive 1e-4 --plot-format svg --html-report -nq \
+  --engine plink2 -cm fdr --suggestive 1e-4 --plot-format svg -nq \
   -o /tmp/vcf2gwas-tests/plink2_linear
 ```
-Runs `plink2 --glm` linear regression across both quantitative traits with merged CSV covariates + 2 genotype PCs.
+Runs `plink2 --glm` linear regression across both quantitative traits with merged CSV covariates + 2 genotype PCs (HTML report is generated automatically by default).
 
 ### 8.2 PLINK2 Binary Logistic / Firth GLM (explicit `--binary` and `0`/`1` auto-detection)
 ```bash
@@ -251,7 +307,7 @@ Runs `plink2 --glm` linear regression across both quantitative traits with merge
 vcf2gwas \
   -v vcf2gwas/input/example.vcf.gz \
   -pf vcf2gwas/input/example.csv -p 1 \
-  --engine plink2 --binary --plot-format png --html-report -nq \
+  --engine plink2 --binary --plot-format png -nq \
   -o /tmp/vcf2gwas-tests/plink2_binary
 
 # Auto-detection of 0/1 binary trait when --binary is omitted
@@ -272,7 +328,7 @@ vcf2gwas \
   -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
   -cf vcf2gwas/input/example_covar.csv -ac --geno-pca 2 \
   --sex-file vcf2gwas/input/example_sex.txt \
-  --engine regenie -cm fdr --suggestive 1e-4 --html-report -nq \
+  --engine regenie -cm fdr --suggestive 1e-4 -nq \
   -o /tmp/vcf2gwas-tests/regenie_qt
 
 # Binary REGENIE (--bt --firth --approx) on example.csv
@@ -280,41 +336,56 @@ vcf2gwas \
   -v vcf2gwas/input/example_chrx.vcf.gz \
   -pf vcf2gwas/input/example.csv -p 1 \
   --sex-file vcf2gwas/input/example_sex.txt \
-  --engine regenie --binary -cm fdr --suggestive 1e-4 --html-report -nq \
+  --engine regenie --binary -cm fdr --suggestive 1e-4 -nq \
   -o /tmp/vcf2gwas-tests/regenie_bt
 ```
 Verifies REGENIE Step 1 + Step 2 execution, `LOG10P` normalization to GEMMA-compatible `.assoc.txt`, and unified downstream plotting/reporting.
 
 ---
 
-## 9. Interactive HTML Report (`--html-report`) & Stage Checkpointing (`--resume`)
+## 9. Default-On Interactive HTML Report (`--no-html-report`) & Stage Checkpointing (`--resume`)
 
 ```bash
 # Run 1: Populates Output/.vcf2gwas_cache/ (filtered VCF, genotype PCA, PLINK BED, kinship)
+# Note: report_*.html is generated by default in v1.1.0 (no --html-report flag needed)
 vcf2gwas \
   -v vcf2gwas/input/example.vcf.gz \
   -pf vcf2gwas/input/example_quant.csv -p trait_q1 \
   -lmm --geno-pca 2 --resume -nq \
   -o /tmp/vcf2gwas-tests/resume_report
 
-# Run 2: Reuses cached stages and adds FDR + suggestive line + GTF annotation + HTML report
+# Run 2: Reuses cached stages and adds FDR + suggestive line + GTF annotation + locus plots + SSF
 vcf2gwas \
   -v vcf2gwas/input/example.vcf.gz \
   -pf vcf2gwas/input/example_quant.csv -p trait_q1 \
   -lmm --geno-pca 2 -cm fdr --suggestive 1e-5 \
   -gf vcf2gwas/input/example_genes.gtf.gz \
-  --html-report --resume -nq \
+  --locus-plot --export-ssf --resume -nq \
   -o /tmp/vcf2gwas-tests/resume_report
+
+# Disable HTML report generation explicitly
+vcf2gwas \
+  -v vcf2gwas/input/example.vcf.gz \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q1 \
+  -lmm --no-html-report -nq \
+  -o /tmp/vcf2gwas-tests/no_report
+ls /tmp/vcf2gwas-tests/no_report/*/Summary/*/report_*.html 2>/dev/null || echo "OK: no HTML report written"
 ```
-Confirm the second run logs `Resumed ... from checkpoint cache` for VCF filtering, genotype PCA, PLINK BED, and kinship matrix, then open the generated `report_*.html` in `Summary/` to verify embedded plots, $\lambda_{\text{GC}}$ badges, table search/sort, and CSV download.
+Confirm Run 2 logs `Resumed ... from checkpoint cache` for VCF filtering, genotype PCA, PLINK BED, and kinship matrix, then open `Summary/report_*.html` to verify:
+* Provenance/command box and run configuration summary
+* Warning banners (failed phenotypes, genomic inflation $\lambda_{\text{GC}} > 1.15$, or automatic LD clumping)
+* QC sample & variant attrition funnel
+* Per-phenotype summary table ($\lambda_{\text{GC}}$ badges, GEMMA $h^2 \pm \text{SE}$, top hit, clumped loci count)
+* Tabbed plot explorer (Manhattan, QQ, LocusZoom, QC) with click-to-zoom lightbox
+* Searchable/sortable gene-annotated SNP table with CSV download, clumped loci tables, candidate gene overview, and GWAS-SSF export links
 
 ---
 
-## 10. Configuration Files (`--config`), Pre-Flight Validation (`--dry-run`) & Verbosity (`--verbose`, `--quiet`)
+## 10. Configuration Files (`--config`), Input Validation (`--dry-run`) & Verbosity (`--verbose`, `--quiet`)
 
-### 10.1 Pre-flight validation (`--dry-run`)
+### 10.1 Input validation (`--dry-run`)
 ```bash
-# Passing pre-flight check (exits 0 with Result: READY)
+# Passing input validation (exits 0 with Result: READY)
 vcf2gwas \
   -v vcf2gwas/input/example_chrx.vcf.gz \
   -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
@@ -323,7 +394,7 @@ vcf2gwas \
   -gf vcf2gwas/input/example_genes.gtf.gz \
   -lmm --dry-run
 
-# Failing pre-flight check on mismatched chromosome name (exits 1 before running GWAS)
+# Failing input validation on mismatched chromosome name (exits 1 before running GWAS)
 vcf2gwas \
   -v vcf2gwas/input/example_chrx.vcf.gz \
   -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
@@ -346,7 +417,7 @@ lmm = 1
 correction = "fdr"
 suggestive = 1e-4
 genefile = ["vcf2gwas/input/example_genes.gtf.gz"]
-html-report = true
+html-report = false
 noqc = true
 output = "/tmp/vcf2gwas-tests/from_config"
 EOF
@@ -354,8 +425,8 @@ EOF
 # Validate config upfront
 vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml --dry-run
 
-# Override phenotype list (-p) and enable [DEBUG] diagnostic logging (--verbose)
-vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml -p trait_q2 --verbose
+# Override phenotype list (-p), re-enable HTML report (--html-report), and enable [DEBUG] logging (--verbose)
+vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml -p trait_q2 --html-report --verbose
 
 # Silence routine console output (--quiet) while writing full logs to disk
 vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml -p trait_q2 --quiet -o /tmp/vcf2gwas-tests/from_config_quiet
@@ -363,13 +434,77 @@ vcf2gwas --config /tmp/vcf2gwas-tests/run_config.toml -p trait_q2 --quiet -o /tm
 
 ---
 
-## 11. Programmatic Python API Smoke Test
+## 11. Direct PLINK1 (`--bfile`) & PLINK2 (`--pgen`) Inputs
+
+```bash
+# Setup: convert example_chrx.vcf.gz to PLINK1 (.bed/.bim/.fam) and PLINK2 (.pgen/.pvar/.psam)
+mkdir -p /tmp/vcf2gwas-tests/plink_inputs
+plink2 --vcf vcf2gwas/input/example_chrx.vcf.gz --update-sex vcf2gwas/input/example_sex.txt --allow-extra-chr --make-bed --out /tmp/vcf2gwas-tests/plink_inputs/cohort
+plink2 --vcf vcf2gwas/input/example_chrx.vcf.gz --update-sex vcf2gwas/input/example_sex.txt --allow-extra-chr --make-pgen --out /tmp/vcf2gwas-tests/plink_inputs/cohort
+
+# PLINK1 --bfile input validation (does not require bcftools)
+vcf2gwas \
+  --bfile /tmp/vcf2gwas-tests/plink_inputs/cohort \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  -lmm --dry-run
+
+# Full PLINK1 --bfile run with QC filters and genotype PCs
+vcf2gwas \
+  --bfile /tmp/vcf2gwas-tests/plink_inputs/cohort \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  --geno-pca 2 -q 0.05 --geno 0.1 \
+  -lmm -nq \
+  -o /tmp/vcf2gwas-tests/from_bfile
+
+# Full PLINK2 --pgen run with PLINK2 engine, FDR, and LocusZoom plots
+vcf2gwas \
+  --pgen /tmp/vcf2gwas-tests/plink_inputs/cohort \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  --engine plink2 -cm fdr --locus-plot -nq \
+  -o /tmp/vcf2gwas-tests/from_pgen
+
+# Verify mutual exclusion (exits non-zero when combining -v/--vcf with --bfile or --pgen)
+vcf2gwas \
+  -v vcf2gwas/input/example_chrx.vcf.gz \
+  --bfile /tmp/vcf2gwas-tests/plink_inputs/cohort \
+  -pf vcf2gwas/input/example_quant.csv -p trait_q2 \
+  -lm --dry-run || echo "OK: rejected multiple genotype inputs"
+```
+Exercises direct PLINK1/PLINK2 ingestion without `bcftools`, sample/contig inspection in `--dry-run`, QC/PCA filtering, and mutual-exclusion enforcement across `-v`, `--bfile`, and `--pgen`.
+
+---
+
+## 12. GWAS-SSF Standardized Summary Statistics Export (`--export-ssf`)
+
+```bash
+vcf2gwas \
+  -v vcf2gwas/input/example.vcf.gz \
+  -pf vcf2gwas/input/example.csv -p 1 \
+  -lmm --export-ssf -nq \
+  -o /tmp/vcf2gwas-tests/ssf_export
+
+# Inspect exported .ssf.tsv.gz columns/rows and -meta.yaml sidecar
+SSF_FILE=$(find /tmp/vcf2gwas-tests/ssf_export -name "*.ssf.tsv.gz" | head -n 1)
+META_FILE="${SSF_FILE}-meta.yaml"
+gzip -dc "$SSF_FILE" | head -n 10
+cat "$META_FILE"
+
+# Verify MD5 checksum matches data_file_md5sum in metadata YAML
+(sha256sum "$SSF_FILE" >/dev/null 2>&1 || true) && (md5sum "$SSF_FILE" 2>/dev/null || md5 -r "$SSF_FILE")
+```
+Confirms sorted GWAS-SSF v1.0 output (`chromosome`, `base_pair_location`, `effect_allele`, `other_allele`, `beta`, `standard_error`, `effect_allele_frequency`, `p_value`, `rsid`, `n`), matching `data_file_md5sum`, and SSF download links inside `report_*.html`.
+
+---
+
+## 13. Programmatic Python API Smoke Test
 
 ```bash
 python -c '
 import json, tempfile
 from pathlib import Path
 from vcf2gwas import GwasConfig, run_gwas, validate_config
+
+assert GwasConfig().html_report is True, "html_report should default to True"
 
 cfg = GwasConfig(
     vcf="vcf2gwas/input/example_chrx.vcf.gz",
@@ -381,13 +516,14 @@ cfg = GwasConfig(
     sex_file="vcf2gwas/input/example_sex.txt",
     geno=0.1,
     hwe=1e-4,
-    engine="plink2",
+    lmm=1,
     correction="fdr",
     suggestive=1e-4,
     genefile=["vcf2gwas/input/example_genes.gtf.gz"],
     clump=True,
     clump_p1=1e-2,
-    html_report=True,
+    locus_plot=True,
+    export_ssf=True,
     noqc=True,
     output="/tmp/vcf2gwas-tests/python_api",
 )
@@ -399,7 +535,10 @@ res = run_gwas(cfg)
 print("Engine:", res.engine)
 print("SNPs:", res.snp_total, "Sig:", res.snp_sig)
 print("Lambda_GC:", res.lambda_gc)
+print("Heritability:", res.heritability)
 print("Clump files:", res.clump_files)
+print("Locus plots:", res.locus_plots)
+print("SSF files:", res.ssf_files)
 print("HTML report:", res.html_report)
 
 # Also verify GwasConfig.from_file round-trip with overrides
@@ -410,4 +549,4 @@ with tempfile.TemporaryDirectory() as td:
     assert loaded.pheno == ["trait_q2"] and validate_config(loaded).ok
 '
 ```
-Tests pre-flight validation (`validate_config`), `GwasConfig.from_file(...)`, and the typed in-process `run_gwas` / `GwasResult` Python API end to end without invoking the CLI.
+Tests input validation (`validate_config`), `GwasConfig.from_file(...)`, default-on `html_report`, and the typed in-process `run_gwas` / `GwasResult` Python API including `heritability`, `locus_plots`, and `ssf_files`.

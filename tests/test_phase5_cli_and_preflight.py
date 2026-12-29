@@ -212,7 +212,7 @@ def test_example_installer_no_cwd_clutter_and_verbosity(tmp_path, monkeypatch, c
     with Logger("_vtest", str(tmp_path), quiet=False, verbose=True) as log_v:
         log_v.debug_log("visible debug")
     assert "[DEBUG] visible debug" in capsys.readouterr().out
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.1.0"
 
     # Gemma._run_gemma_cmd redirects stdout to DEVNULL and mutes non-error stderr when Log.quiet=True
     seen_kwargs: list[dict] = []

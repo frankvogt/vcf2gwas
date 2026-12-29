@@ -283,10 +283,10 @@ class Processing:
 
     @staticmethod
     def prepare_fam(subset2: str) -> pd.DataFrame:
-        """Read PLINK .fam file and drop the 6th (phenotype) column prior to editing."""
-        fam = pd.read_csv(f"{subset2}.fam", index_col=0, header=None, sep=r"\s+")
-        fam.index = fam.index.astype(str).str.strip()
-        return fam.drop(fam.columns[4], axis=1)
+        """Read PLINK .fam file indexed by IID (col 1) while preserving FID (col 0) and dropping col 5."""
+        fam = pd.read_csv(f"{subset2}.fam", header=None, sep=r"\s+", dtype={0: str, 1: str})
+        fam.index = fam[1].astype(str).str.strip()
+        return fam.drop(fam.columns[5], axis=1)
 
     @staticmethod
     def edit_fam(
@@ -307,10 +307,10 @@ class Processing:
                 msg = f"Selected {string}(s) not in {string} file"
                 raise_error(IndexError, msg, Log)
         fam2 = fam.dropna(axis=1, how="all")
-        if len(fam2.columns) <= 4:
+        if len(fam2.columns) <= 5:
             msg = "Please make sure that the individual names don't contain any special characters/delimiters/spaces"
             raise_error(ValueError, msg, Log)
-        fam.to_csv(f"{subset2}.fam", sep=" ", header=False, na_rep="NA")
+        fam.to_csv(f"{subset2}.fam", sep=" ", header=False, index=False, na_rep="NA")
         Log.print_log(f"{string}(s) added to .fam file")
         return pheno_subset_new.columns.tolist()
 
@@ -535,6 +535,77 @@ class Processing:
         df.to_csv(f"{name}.csv", index=False)
         return cols2
 
+    @staticmethod
+    def read_plink_samples(prefix: str, source_format: str = "bfile") -> list[str]:
+        """Read sample IIDs from a PLINK1 .fam or PLINK2 .psam file."""
+        if source_format == "pgen":
+            psam_path = f"{prefix}.psam"
+            with open(psam_path, encoding="utf-8", errors="replace") as fh:
+                lines = [ln.strip() for ln in fh if ln.strip()]
+            if not lines:
+                return []
+            if lines[0].startswith("#") or "IID" in lines[0].split():
+                header = [c.lstrip("#") for c in lines[0].split()]
+                iid_idx = header.index("IID") if "IID" in header else (1 if len(header) > 1 else 0)
+                return [ln.split()[iid_idx] for ln in lines[1:] if len(ln.split()) > iid_idx]
+            return [ln.split()[1] if len(ln.split()) > 1 else ln.split()[0] for ln in lines]
+
+        fam_path = f"{prefix}.fam"
+        with open(fam_path, encoding="utf-8", errors="replace") as fh:
+            samples: list[str] = []
+            for ln in fh:
+                parts = ln.strip().split()
+                if not parts:
+                    continue
+                samples.append(parts[1] if len(parts) > 1 else parts[0])
+        return samples
+
+    @staticmethod
+    def pca_from_bfile(
+        bfile_prefix: str,
+        n: int,
+        memory: int,
+        threads: int,
+        chrom: int,
+        dir_temp: str,
+    ) -> list[str]:
+        """Extract genotype principal components directly from a PLINK1 BED fileset."""
+        name = os.path.join(dir_temp, "vcf2gwas_geno_pca")
+        cmd = [
+            "plink",
+            "--pca",
+            str(n),
+            "--bfile",
+            bfile_prefix,
+            "--mind",
+            "1",
+            "--out",
+            name,
+            "--allow-no-sex",
+            "--allow-extra-chr",
+            "--memory",
+            str(memory),
+            "--threads",
+            str(threads),
+        ]
+        if chrom > 24:
+            cmd.extend(["--chr-set", str(min(chrom, 95))])
+
+        do_pca = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+        do_pca.check_returncode()
+
+        df = pd.read_csv(f"{name}.eigenvec", header=None, sep=r"\s+")
+        while len(df.columns) > n + 1:
+            df = df.drop(df.columns[0], axis=1)
+        cols = [""] + [f"PC{i + 1}" for i in range(n)]
+        cols2 = [f"PC{i + 1}" for i in range(n)]
+        df.columns = pd.Index(cols)
+        for file in os.listdir(dir_temp):
+            if file.startswith("vcf2gwas_geno_pca"):
+                os.remove(os.path.join(dir_temp, file))
+        df.to_csv(f"{name}.csv", index=False)
+        return cols2
+
 
 class Converter:
     """Functions for compressing, indexing, filtering, and converting genotype files."""
@@ -734,6 +805,147 @@ class Converter:
                 )
             print(f"plink2 failed (exit code {proc.returncode}): {detail}{hint}", file=sys.stderr)
             proc.check_returncode()
+
+    @staticmethod
+    def read_plink_chroms(
+        prefix: str,
+        source_format: str = "bfile",
+        chr_filter: Sequence[str] | None = None,
+    ) -> tuple[list[str], int, int]:
+        """Read chromosomes from .bim or .pvar and return (chr_list, chr_num, effective_chrom)."""
+        chrom_set: set[str] = set()
+        if source_format == "pgen":
+            pvar_path = f"{prefix}.pvar"
+            with open(pvar_path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line or line.startswith("#"):
+                        continue
+                    chrom_set.add(line.split("\t", 1)[0].split()[0])
+        else:
+            bim_path = f"{prefix}.bim"
+            with open(bim_path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.strip().split()
+                    if parts:
+                        chrom_set.add(parts[0])
+
+        if chr_filter is not None:
+            chr_list = list(dict.fromkeys(chr_filter))
+            if not set(chr_list).issubset(chrom_set):
+                raise ValueError("Please provide the chromosomes in the same format as in the PLINK file")
+        else:
+            chr_list = sorted(chrom_set)
+        eff_chrom = Converter.check_chrom_exemption(chr_list or chrom_set)
+        return chr_list, len(chr_list), eff_chrom
+
+    @staticmethod
+    def prepare_plink_input(
+        source_prefix: str,
+        source_format: str,
+        out_prefix: str,
+        min_af: float = 0.0,
+        chrom: int = 1,
+        memory: int = 2000,
+        threads: int = 1,
+        chr_list: Sequence[str] | None = None,
+        keep_samples: Sequence[str] | None = None,
+        sex_file: str | None = None,
+        split_par: str | None = None,
+        geno: float | None = None,
+        mind: float | None = None,
+        hwe: float | None = None,
+    ) -> None:
+        """Filter/subset a PLINK1 (--bfile) or PLINK2 (--pgen) fileset into PLINK1 BED format."""
+        if geno is not None and not (0.0 <= geno <= 1.0):
+            raise ValueError(f"--geno missingness threshold must be between 0.0 and 1.0 (got {geno})")
+        if mind is not None and not (0.0 <= mind <= 1.0):
+            raise ValueError(f"--mind missingness threshold must be between 0.0 and 1.0 (got {mind})")
+        if hwe is not None and not (0.0 < hwe <= 1.0):
+            raise ValueError(f"--hwe p-value threshold must be in (0.0, 1.0] (got {hwe})")
+
+        input_flag = "--pfile" if source_format == "pgen" else "--bfile"
+        os.makedirs(os.path.dirname(out_prefix) or ".", exist_ok=True)
+        cmd = [
+            "plink2",
+            input_flag,
+            source_prefix,
+            "--make-bed",
+            "--out",
+            out_prefix,
+            "--mind",
+            str(mind) if mind is not None else "1",
+            "--allow-extra-chr",
+            "--memory",
+            str(memory),
+            "--threads",
+            str(threads),
+        ]
+        if min_af and min_af > 0.0:
+            cmd.extend(["--maf", str(min_af)])
+        if geno is not None:
+            cmd.extend(["--geno", str(geno)])
+        if hwe is not None:
+            cmd.extend(["--hwe", str(hwe)])
+        if chr_list:
+            cmd.extend(["--chr", ",".join(str(c) for c in chr_list)])
+        if chrom > 24:
+            cmd.extend(["--chr-set", str(min(chrom, 95))])
+        if sex_file:
+            cmd.extend(["--update-sex", sex_file])
+        if split_par:
+            cmd.extend(["--split-par", split_par])
+
+        keep_file: str | None = None
+        if keep_samples is not None:
+            keep_set = {str(s).strip() for s in keep_samples}
+            keep_rows: list[tuple[str, str]] = []
+            if source_format == "pgen":
+                with open(f"{source_prefix}.psam", encoding="utf-8", errors="replace") as fh:
+                    lines = [ln.strip() for ln in fh if ln.strip()]
+                if lines and (lines[0].startswith("#") or "IID" in lines[0].split()):
+                    hdr = [c.lstrip("#") for c in lines[0].split()]
+                    iid_i = hdr.index("IID") if "IID" in hdr else (1 if len(hdr) > 1 else 0)
+                    fid_i = hdr.index("FID") if "FID" in hdr else None
+                    for ln in lines[1:]:
+                        parts = ln.split()
+                        if len(parts) > iid_i and parts[iid_i] in keep_set:
+                            fid = parts[fid_i] if fid_i is not None and len(parts) > fid_i else parts[iid_i]
+                            keep_rows.append((fid, parts[iid_i]))
+                else:
+                    for ln in lines:
+                        parts = ln.split()
+                        if len(parts) >= 2 and parts[1] in keep_set:
+                            keep_rows.append((parts[0], parts[1]))
+                        elif parts and parts[0] in keep_set:
+                            keep_rows.append((parts[0], parts[0]))
+            else:
+                with open(f"{source_prefix}.fam", encoding="utf-8", errors="replace") as fh:
+                    for ln in fh:
+                        parts = ln.strip().split()
+                        if len(parts) >= 2 and parts[1] in keep_set:
+                            keep_rows.append((parts[0], parts[1]))
+                        elif parts and parts[0] in keep_set:
+                            keep_rows.append((parts[0], parts[0]))
+            keep_file = f"{out_prefix}.keep.tmp"
+            with open(keep_file, "w", encoding="utf-8") as fh:
+                for fid, iid in keep_rows:
+                    fh.write(f"{fid}\t{iid}\n")
+            cmd.extend(["--keep", keep_file])
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                stderr = (proc.stderr or "").strip()
+                stdout = (proc.stdout or "").strip()
+                detail = stderr or stdout or f"exit code {proc.returncode}"
+                print(f"plink2 failed (exit code {proc.returncode}): {detail}", file=sys.stderr)
+                proc.check_returncode()
+        finally:
+            if keep_file and os.path.exists(keep_file):
+                try:
+                    os.remove(keep_file)
+                except OSError:
+                    pass
 
     @staticmethod
     def remove_files(subset: str, File: str | None, subset2: str, snp_file: str) -> None:

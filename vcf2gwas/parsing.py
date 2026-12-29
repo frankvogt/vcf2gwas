@@ -155,8 +155,8 @@ def getArgs(argv=None):
         help="choose the metric for UMAP to use to compute the distances in high dimensional space \nDefault: %(default)s \nAvailable metrics: %(choices)s"
     )
     parser.add_argument(
-        "-t", "--transform", metavar="<str>", type=str, nargs="?", const="wisconsin", choices=['total', 'max', 'normalize', 'range', 'standardize', 'hellinger', 'log', 'logp1', 'pa', 'wisconsin'],
-        help="transform the input phenotype file \napplies the selected metric across rows \nDefault: %(const)s \nAvailable metrics: %(choices)s"
+        "-t", "--transform", metavar="<str>", type=str, nargs="?", const="wisconsin", choices=['total', 'max', 'normalize', 'range', 'standardize', 'hellinger', 'log', 'logp1', 'pa', 'wisconsin', 'int'],
+        help="transform the input phenotype file \napplies the selected metric (note: 'int' applies rank-based inverse normal transformation per column) \nDefault: %(const)s \nAvailable metrics: %(choices)s"
     )
     parser.add_argument(
         "-KC", "--kcpca", metavar="<float>", nargs='?', const=0.5, type=float,
@@ -199,8 +199,24 @@ def getArgs(argv=None):
         help="draw suggestive threshold line on Manhattan plots (p-value < 1 or -log10(p) >= 1)"
     )
     parser.add_argument(
+        "--bfile", metavar="<prefix>", type=str, default=None,
+        help="direct PLINK1 binary fileset prefix (.bed/.bim/.fam) as genotype input instead of -v/--vcf"
+    )
+    parser.add_argument(
+        "--pgen", metavar="<prefix>", type=str, default=None,
+        help="direct PLINK2 binary fileset prefix (.pgen/.pvar/.psam) as genotype input instead of -v/--vcf"
+    )
+    parser.add_argument(
         "--clump", action="store_true", default=False,
-        help="perform LD clumping via plink --clump on association results"
+        help="force LD clumping via plink --clump on association results regardless of hit count"
+    )
+    parser.add_argument(
+        "--no-clump", action="store_true", default=False,
+        help="disable LD clumping (including automatic clumping of clustered significant SNPs)"
+    )
+    parser.add_argument(
+        "--clump-auto-min", metavar="<int>", type=int, default=20,
+        help="auto-enable LD clumping when a phenotype has >= <int> clustered significant SNPs within --clump-kb (0 disables; default: %(default)s)"
     )
     parser.add_argument(
         "--clump-p1", metavar="<float>", type=float, default=1e-4,
@@ -215,6 +231,22 @@ def getArgs(argv=None):
         help="physical window (kb) for LD clumping (default: %(default)s)"
     )
     parser.add_argument(
+        "--locus-plot", action="store_true", default=False,
+        help="generate LocusZoom-style regional LD + gene-track plots around top independent lead SNPs"
+    )
+    parser.add_argument(
+        "--locus-window", metavar="<kb>", type=int, default=250,
+        help="half-window size in kb around each lead SNP for --locus-plot (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--locus-max", metavar="<int>", type=int, default=5,
+        help="maximum number of regional locus plots per phenotype (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--export-ssf", action="store_true", default=False,
+        help="export standardized GWAS-SSF summary statistics (.ssf.tsv.gz + -meta.yaml sidecar)"
+    )
+    parser.add_argument(
         "--engine", metavar="<backend>", type=str, choices=["gemma", "plink2", "regenie"], default="gemma",
         help="GWAS association engine backend: 'gemma' (default), 'plink2', or 'regenie'"
     )
@@ -227,8 +259,12 @@ def getArgs(argv=None):
         help="output image format for generated plots: 'png' (default), 'pdf', or 'svg'"
     )
     parser.add_argument(
-        "--html-report", action="store_true", default=False,
-        help="generate a self-contained interactive HTML summary report"
+        "--html-report", action="store_true", default=None,
+        help="generate the interactive HTML summary report (enabled by default; use --no-html-report to disable)"
+    )
+    parser.add_argument(
+        "--no-html-report", action="store_true", default=False,
+        help="disable automatic generation of the interactive HTML summary report"
     )
     parser.add_argument(
         "--resume", action="store_true", default=False,
@@ -335,8 +371,18 @@ def getArgs(argv=None):
     for k, vals in config_lists.items():
         if getattr(args, k, None) is None:
             setattr(args, k, vals)
-    if not getattr(args, "example", False) and not getattr(args, "vcf", None):
-        parser.error("the following arguments are required: -v/--vcf (or pass --config <file> / --example)")
+    if args.no_html_report:
+        args.html_report = False
+    elif args.html_report is None:
+        args.html_report = True
+
+    sources = [bool(getattr(args, s, None)) for s in ("vcf", "bfile", "pgen")]
+    if sum(sources) > 1:
+        parser.error("Specify only one genotype input source: -v/--vcf, --bfile, or --pgen")
+    if not getattr(args, "example", False) and sum(sources) == 0:
+        parser.error(
+            "the following arguments are required: -v/--vcf, --bfile, or --pgen (or pass --config <file> / --example)"
+        )
     return args
 
 class Parser:
@@ -530,3 +576,30 @@ class Parser:
 
     def set_quiet(self):
         return self.args.quiet
+
+    def set_bfile(self):
+        return self.args.bfile
+
+    def set_pgen(self):
+        return self.args.pgen
+
+    def set_no_clump(self):
+        return self.args.no_clump
+
+    def set_clump_auto_min(self):
+        return self.args.clump_auto_min
+
+    def set_locus_plot(self):
+        return self.args.locus_plot
+
+    def set_locus_window(self):
+        return self.args.locus_window
+
+    def set_locus_max(self):
+        return self.args.locus_max
+
+    def set_export_ssf(self):
+        return self.args.export_ssf
+
+    def set_no_html_report(self):
+        return self.args.no_html_report

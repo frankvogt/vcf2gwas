@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from vcf2gwas.config import GwasConfig, GwasResult
 from vcf2gwas.validation import ValidationCheck, ValidationReport, validate_config

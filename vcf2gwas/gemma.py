@@ -32,6 +32,29 @@ class Gemma:
         return 0
 
     @staticmethod
+    def read_gemma_pve(path: str, prefix: str) -> tuple[float | None, float | None]:
+        """Parse SNP heritability estimate (PVE) and SE from GEMMA's .log.txt output."""
+        log_file = os.path.join(path, f"{prefix}.log.txt")
+        if not os.path.isfile(log_file):
+            return None, None
+        pve: float | None = None
+        se_pve: float | None = None
+        with open(log_file, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                lower = line.lower().strip()
+                if lower.startswith("## pve estimate") and "=" in line:
+                    try:
+                        pve = float(line.split("=", 1)[1].strip().split()[0])
+                    except ValueError:
+                        pass
+                elif lower.startswith("## se(pve)") and "=" in line:
+                    try:
+                        se_pve = float(line.split("=", 1)[1].strip().split()[0])
+                    except ValueError:
+                        pass
+        return pve, se_pve
+
+    @staticmethod
     def write_gemma_ind(path: str, prefix: str, dir_temp: str | None) -> int:
         n = Gemma.read_gemma_ind(path, prefix)
         if dir_temp is not None:

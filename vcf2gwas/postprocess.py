@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
+from vcf2gwas.export import export_gwas_ssf
+from vcf2gwas.gemma import Gemma
 from vcf2gwas.io_utils import make_dir
+from vcf2gwas.locus import compute_lead_ld_r2, plot_locus_region, select_lead_snps
 from vcf2gwas.plotting import (
     benjamini_hochberg,
     bslmm_diagnostics,
@@ -262,6 +267,22 @@ class Post_analysis:
         return csv_out
 
     @staticmethod
+    def should_auto_clump(sig_df: pd.DataFrame, auto_min: int = 20, clump_kb: int = 250) -> bool:
+        """Return True when significant SNPs are numerous enough and clustered within `clump_kb`."""
+        if auto_min <= 0 or sig_df.empty or len(sig_df) < auto_min:
+            return False
+        if not {"chr", "ps"}.issubset(sig_df.columns):
+            return False
+        win_bp = max(1, int(clump_kb)) * 1000
+        for _chrom, grp in sig_df.groupby(sig_df["chr"].astype(str), sort=False):
+            pos = np.sort(pd.to_numeric(grp["ps"], errors="coerce").dropna().to_numpy(dtype=np.int64))
+            if pos.size < 2:
+                continue
+            if bool(np.any(np.diff(pos) <= win_bp)):
+                return True
+        return False
+
+    @staticmethod
     def run_postprocessing(
         top_ten: list[list[str]],
         top_sig: list[list[str]],
@@ -281,6 +302,8 @@ class Post_analysis:
         suggestive: float | None = None,
         plot_format: str = "png",
         clump: bool = False,
+        no_clump: bool = False,
+        clump_auto_min: int = 20,
         clump_p1: float = 1e-4,
         clump_r2: float = 0.5,
         clump_kb: int = 250,
@@ -288,16 +311,49 @@ class Post_analysis:
         memory: int = 2000,
         threads: int = 1,
         chrom: int = 1,
+        locus_plot: bool = False,
+        locus_window: int = 250,
+        locus_max: int = 5,
+        genes_df: pd.DataFrame | None = None,
+        export_ssf: bool = False,
+        engine_name: str = "gemma",
+        n_samples: int | None = None,
     ) -> dict[str, Any]:
         """Run post-processing and plotting for a completed GWAS analysis."""
         Log.print_log(f"Starting post-processing of {i}..")
-        meta: dict[str, Any] = {"lambda_gc": None, "clump_file": None, "plot_files": []}
+        meta: dict[str, Any] = {
+            "lambda_gc": None,
+            "clump_file": None,
+            "plot_files": [],
+            "locus_plots": [],
+            "ssf_files": [],
+            "heritability": None,
+            "auto_clumped": False,
+            "pheno_metric": {},
+        }
+        pve_info: dict[str, float | None] | None = None
+
         if model in ("-lm", "-lmm") and n is not None:
+            if model == "-lmm" and engine_name == "gemma":
+                pve_val, pve_se = Gemma.read_gemma_pve(path, prefix2)
+                if pve_val is not None:
+                    pve_info = {"pve": pve_val, "se": pve_se}
+                    meta["heritability"] = pve_info
+                    se_str = f" ± {pve_se:.4f}" if pve_se is not None else ""
+                    Log.print_log(f"Estimated SNP heritability (PVE / h²): {pve_val:.4f}{se_str}")
+                    with open(os.path.join(path, f"Summary_{prefix2}.txt"), "a") as file:
+                        file.write(f"Estimated SNP heritability (PVE / h2): {pve_val:.4f}{se_str}\n")
+
             pcols = Lin_models.set_pcol(n)
             Log.print_log("Summarizing p-values..")
             sig_count = 0
             df2 = pd.DataFrame()
             p_col = pcols[-1]
+            plot_dict: dict[str, list[str]] = {"manhattan": [], "qq": [], "locus": [], "diagnostics": []}
+            clump_loci_count = 0
+            sig_p_thresh: float | None = None
+            lam: float | None = None
+
             for p in pcols:
                 df = Lin_models.load_df(prefix2, "assoc", path)
                 x = len(df.index)
@@ -311,8 +367,22 @@ class Post_analysis:
                 df2 = Lin_models.get_p_values(df, p, prefix2, path, correction=correction)
                 Log.print_log(f'Variants with the best {p} score saved in {os.path.join(path, "best_p-values")}')
 
+                # Resolve numeric p-value significance threshold
+                if sigval is not None:
+                    sig_p_thresh = float(10.0 ** (-sigval)) if sigval > 0 else None
+                elif correction == "fdr" and "p_adj" in df2.columns:
+                    rej = df2["p_adj"] <= 0.05
+                    sig_p_thresh = float(pd.to_numeric(df2.loc[rej, p], errors="coerce").max()) if bool(rej.any()) else None
+                elif x > 0:
+                    sig_p_thresh = 0.05 / x
+                else:
+                    sig_p_thresh = None
+
+                p_numeric = pd.to_numeric(df2[p], errors="coerce") if p in df2.columns else pd.Series(dtype=float)
+                sig_rows = df2[p_numeric <= sig_p_thresh] if (sig_p_thresh is not None and not df2.empty) else pd.DataFrame()
+
                 sig_count = 0
-                lam: float | None = None
+                lam = None
                 if not noplot:
                     df3 = Lin_models.format_data(prefix2, "assoc", p, path)
                     sig_count = Lin_models.manh_plot(
@@ -333,9 +403,12 @@ class Post_analysis:
                     lam = Lin_models.qq_plot(df, p, prefix2, path, Log, plot_format=plot_format, dir_temp=dir_temp)
                     manh_file = os.path.join(path, "manhattan", f"{p}_manh_{prefix2}.{plot_format}")
                     qq_file = os.path.join(path, "QQ", f"{p}_qq_{prefix2}.{plot_format}")
-                    for pf in (manh_file, qq_file):
-                        if os.path.isfile(pf):
-                            meta["plot_files"].append(pf)
+                    if os.path.isfile(manh_file):
+                        meta["plot_files"].append(manh_file)
+                        plot_dict["manhattan"].append(manh_file)
+                    if os.path.isfile(qq_file):
+                        meta["plot_files"].append(qq_file)
+                        plot_dict["qq"].append(qq_file)
                 else:
                     lam = compute_lambda_gc(pd.to_numeric(df[p], errors="coerce"))
                     if lam is not None:
@@ -349,8 +422,22 @@ class Post_analysis:
                         with open(os.path.join(dir_temp, "vcf2gwas_lambda_gc.txt"), "a") as file:
                             file.write(f"{i}\t{lam:.6f}\n")
 
-                if clump and bfile_prefix is not None:
-                    assoc_file = os.path.join(path, f"{prefix2}.assoc.txt")
+                auto_trigger = (
+                    (not clump)
+                    and (not no_clump)
+                    and (bfile_prefix is not None)
+                    and (shutil.which("plink") is not None)
+                    and Post_analysis.should_auto_clump(sig_rows, auto_min=clump_auto_min, clump_kb=clump_kb)
+                )
+                run_clump_now = (clump and not no_clump) or auto_trigger
+                clump_csv: str | None = None
+                assoc_file = os.path.join(path, f"{prefix2}.assoc.txt")
+                if run_clump_now and bfile_prefix is not None:
+                    if auto_trigger:
+                        meta["auto_clumped"] = True
+                        Log.print_log(
+                            f"Auto-enabling LD clumping for {i} ({len(sig_rows)} clustered significant SNPs >= {clump_auto_min}; pass --no-clump to disable)"
+                        )
                     clump_csv = Post_analysis.run_clumping(
                         bfile_prefix,
                         assoc_file,
@@ -367,11 +454,102 @@ class Post_analysis:
                     )
                     if clump_csv is not None:
                         meta["clump_file"] = clump_csv
+                        try:
+                            clump_loci_count = len(pd.read_csv(clump_csv))
+                        except Exception:
+                            clump_loci_count = 0
                         if dir_temp is not None:
                             with open(os.path.join(dir_temp, "vcf2gwas_clump_paths.txt"), "a") as file:
                                 file.write(f"{clump_csv}\n")
 
+                if locus_plot and p == pcols[-1]:
+                    leads = select_lead_snps(
+                        df2,
+                        p,
+                        clump_csv=clump_csv,
+                        sig_p_thresh=sig_p_thresh,
+                        window_kb=locus_window,
+                        max_loci=locus_max,
+                    )
+                    sig_y = float(-np.log10(max(sig_p_thresh, np.finfo(float).tiny))) if sig_p_thresh else None
+                    sugg_y = (
+                        float(-np.log10(suggestive)) if (suggestive is not None and 0 < suggestive < 1.0)
+                        else (float(suggestive) if (suggestive is not None and suggestive >= 1.0) else None)
+                    )
+                    ld_work = os.path.join(path, "locus_plots", "_ld_tmp")
+                    for lead in leads:
+                        ld_map = (
+                            compute_lead_ld_r2(bfile_prefix, lead["rs"], locus_window, ld_work, memory, threads, chrom)
+                            if bfile_prefix is not None
+                            else {lead["rs"]: 1.0}
+                        )
+                        lpath = plot_locus_region(
+                            df2,
+                            p,
+                            lead["rs"],
+                            lead["chr"],
+                            lead["ps"],
+                            path,
+                            prefix2,
+                            ld_r2=ld_map,
+                            genes_df=genes_df,
+                            window_kb=locus_window,
+                            sig_log10p=sig_y,
+                            suggestive_log10p=sugg_y,
+                            plot_format=plot_format,
+                        )
+                        if lpath is not None and os.path.isfile(lpath):
+                            meta["locus_plots"].append(lpath)
+                            meta["plot_files"].append(lpath)
+                            plot_dict["locus"].append(lpath)
+                    if os.path.isdir(ld_work):
+                        shutil.rmtree(ld_work, ignore_errors=True)
+                    if meta["locus_plots"]:
+                        Log.print_log(f"Generated {len(meta['locus_plots'])} regional locus plot(s) in {os.path.join(path, 'locus_plots')}")
+
+                if export_ssf and p == pcols[-1] and os.path.isfile(assoc_file):
+                    ind_n = n_samples if n_samples is not None else (Gemma.read_gemma_ind(path, prefix2) or None)
+                    ssf_tsv, _ssf_meta = export_gwas_ssf(
+                        assoc_file,
+                        p,
+                        path,
+                        prefix2,
+                        trait_name=i,
+                        engine=engine_name,
+                        n_samples=ind_n,
+                    )
+                    meta["ssf_files"].append(ssf_tsv)
+                    Log.print_log(f'GWAS-SSF summary statistics saved to "{ssf_tsv}"')
+
                 p_col = p
+
+            top_snp_info: dict[str, Any] | None = None
+            if not df2.empty and p_col in df2.columns:
+                valid_top = df2[pd.to_numeric(df2[p_col], errors="coerce").notna()]
+                if not valid_top.empty:
+                    tr = valid_top.iloc[0]
+                    top_snp_info = {
+                        "rs": str(tr["rs"]) if "rs" in valid_top.columns else "",
+                        "chr": str(tr["chr"]) if "chr" in valid_top.columns else "",
+                        "ps": int(tr["ps"]) if "ps" in valid_top.columns and pd.notna(tr["ps"]) else None,
+                        "p_value": float(tr[p_col]),
+                        "p_adj": float(tr["p_adj"]) if "p_adj" in valid_top.columns and pd.notna(tr["p_adj"]) else None,
+                        "beta": float(tr["beta"]) if "beta" in valid_top.columns and pd.notna(tr["beta"]) else None,
+                        "se": float(tr["se"]) if "se" in valid_top.columns and pd.notna(tr["se"]) else None,
+                        "af": float(tr["af"]) if "af" in valid_top.columns and pd.notna(tr["af"]) else None,
+                    }
+            meta["pheno_metric"] = {
+                "n_samples": n_samples if n_samples is not None else (Gemma.read_gemma_ind(path, prefix2) or None),
+                "snp_total": int(len(df2.index)),
+                "snp_sig": int(sig_count),
+                "sig_level": f"{sig_p_thresh:.2e}" if sig_p_thresh is not None else "-",
+                "lambda_gc": lam,
+                "heritability": pve_info,
+                "top_snp": top_snp_info,
+                "clump_loci_count": clump_loci_count,
+                "auto_clumped": bool(meta["auto_clumped"]),
+                "plots": plot_dict,
+            }
 
             Lin_models.make_top_list(df2, top_ten, top_sig, top_all, n_top, sig_count, p_col, i, path, prefix2, dir_temp)
 
@@ -380,6 +558,12 @@ class Post_analysis:
             Bslmm.format_col(prefix2, path)
             df = Bslmm.load_df(prefix2, "hyp", path)
             df = Bslmm.rm_unnamed(df)
+            if "pve" in df.columns and not df["pve"].dropna().empty:
+                pve_mean = float(df["pve"].mean())
+                pve_sd = float(df["pve"].std(ddof=1)) if len(df["pve"].dropna()) > 1 else None
+                pve_info = {"pve": pve_mean, "se": pve_sd}
+                meta["heritability"] = pve_info
+                Log.print_log(f"BSLMM mean PVE (h²): {pve_mean:.4f}" + (f" ± {pve_sd:.4f}" if pve_sd is not None else ""))
             a = Bslmm.get_hyper(df, prefix2, path)
             Log.print_log(
                 f'Mean, median, and 95% ETPI of hyperparameters saved as "hyperparameters.csv" in {os.path.join(path, "hyperparameters")}'
@@ -403,6 +587,12 @@ class Post_analysis:
             )
 
             sig_count = 0
+            bslmm_plots: dict[str, list[str]] = {"manhattan": [], "qq": [], "locus": [], "diagnostics": []}
+            diag_dir = os.path.join(path, "diagnostics")
+            if os.path.isdir(diag_dir):
+                for fn in sorted(os.listdir(diag_dir)):
+                    if fn.endswith(f".{plot_format}"):
+                        bslmm_plots["diagnostics"].append(os.path.join(diag_dir, fn))
             if not noplot:
                 df4 = Bslmm.format_data(prefix2, "param", "gamma", path)
                 n1 = Bslmm.manh_plot(
@@ -417,6 +607,20 @@ class Post_analysis:
                     pf = os.path.join(path, "manhattan", f"{pcol_bslmm}_manh_{prefix2}.{plot_format}")
                     if os.path.isfile(pf):
                         meta["plot_files"].append(pf)
+                        bslmm_plots["manhattan"].append(pf)
+
+            meta["pheno_metric"] = {
+                "n_samples": n_samples if n_samples is not None else (Gemma.read_gemma_ind(path, prefix2) or None),
+                "snp_total": int(x),
+                "snp_sig": int(sig_count),
+                "sig_level": "-",
+                "lambda_gc": None,
+                "heritability": pve_info,
+                "top_snp": None,
+                "clump_loci_count": 0,
+                "auto_clumped": False,
+                "plots": bslmm_plots,
+            }
 
             Bslmm.make_top_list(df3, top_ten, top_sig, top_all, n_top, sig_count, "gamma", i, path, prefix2, dir_temp)
         else:

@@ -224,6 +224,7 @@ class Logger:
         mind: float | None = None,
         hwe: float | None = None,
         clump: bool = False,
+        heritability: dict[str, dict[str, float | None]] | None = None,
     ) -> None:
         """Write summary of input variables, parameters, and results."""
         a = b = c = d = e = f = g = h = i = j = k = l = m = n = o = p = q = r = s = t = u = ""
@@ -384,6 +385,15 @@ class Logger:
         if lambda_gc:
             lam_disp = ", ".join(f"{k_p}: {v_l:.4f}" for k_p, v_l in sorted(lambda_gc.items()))
             au += f"\n- Genomic inflation (lambda_GC): {lam_disp}"
+        if heritability:
+            h2_parts = []
+            for k_p, h_info in sorted(heritability.items()):
+                pve_v = h_info.get("pve")
+                se_v = h_info.get("se")
+                if pve_v is not None:
+                    h2_parts.append(f"{k_p}: {pve_v:.4f}" + (f" ± {se_v:.4f}" if se_v is not None else ""))
+            if h2_parts:
+                au += f"\n- SNP heritability (PVE / h2): {', '.join(h2_parts)}"
         if failed_count > 0:
             at = f"\nGEMMA failed for {failed_count} phenotype(s) ({failed_list})"
         else:
