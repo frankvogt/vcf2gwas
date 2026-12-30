@@ -1,8 +1,8 @@
 # vcf2gwas
-[![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/version.svg)](https://anaconda.org/fvogt257/vcf2gwas)
-[![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/latest_release_date.svg)](https://anaconda.org/fvogt257/vcf2gwas)
-[![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/license.svg)](https://anaconda.org/fvogt257/vcf2gwas)
-[![Anaconda-Server Badge](https://anaconda.org/fvogt257/vcf2gwas/badges/platforms.svg)](https://anaconda.org/fvogt257/vcf2gwas)
+[![Anaconda-Server Badge](https://anaconda.org/bioconda/vcf2gwas/badges/version.svg)](https://anaconda.org/bioconda/vcf2gwas)
+[![Anaconda-Server Badge](https://anaconda.org/bioconda/vcf2gwas/badges/latest_release_date.svg)](https://anaconda.org/bioconda/vcf2gwas)
+[![Anaconda-Server Badge](https://anaconda.org/bioconda/vcf2gwas/badges/license.svg)](https://anaconda.org/bioconda/vcf2gwas)
+[![Anaconda-Server Badge](https://anaconda.org/bioconda/vcf2gwas/badges/platforms.svg)](https://anaconda.org/bioconda/vcf2gwas)
 ## Contents
 
 * [About The Project](#about-the-project)
@@ -83,10 +83,8 @@ conda activate myenv
 Now, the *vcf2gwas* package can be installed:
 
 ```
-conda install vcf2gwas -c conda-forge -c bioconda -c fvogt257 
+conda install -c conda-forge -c bioconda vcf2gwas
 ```
-
-*(Note: A Bioconda-ready recipe is available in [`conda.recipe/meta.yaml`](conda.recipe/meta.yaml). Once published on Bioconda, `-c fvogt257` will no longer be required.)*
 
 Alternatively, from a cloned repository using `environment.yml` (recommended for Python 3.10–3.13):
 

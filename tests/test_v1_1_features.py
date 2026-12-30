@@ -598,15 +598,3 @@ def test_prepare_and_edit_fam_aligns_by_iid_when_fid_differs(tmp_path: Path):
     nan_df = pd.DataFrame({"trait": [np.nan, np.nan]}, index=["5837", "6009"])
     with pytest.raises(ValueError):
         Processing.edit_fam(fam.copy(), nan_df, str(tmp_path / "cohort_nan"), [1], "p", "Phenotype", dummy_log)
-
-
-def test_bioconda_recipe_metadata():
-    meta_path = Path(__file__).resolve().parent.parent / "conda.recipe" / "meta.yaml"
-    text = meta_path.read_text(encoding="utf-8")
-    assert f'set version = "{__version__}"' in text
-    assert "git_url:" not in text
-    assert "https://pypi.org/packages/source/v/vcf2gwas/" in text
-    assert "run_exports:" in text
-    assert "recipe-maintainers:" in text
-    assert "frankvogt" in text
-    assert "doi:10.1093/bioinformatics/btab710" in text
